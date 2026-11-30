@@ -218,6 +218,23 @@ async fn sync_vault_with_peers(
                 }
                 Err(e) => {
                     tracing::warn!("sync: {} failed: {e}", p.name);
+                    // P1-6: a failed sync may have left the disk half-updated
+                    // (the clone writes note files / sidecars as it goes, then
+                    // is discarded on failure). Re-scan the KEPT vault so the
+                    // in-memory index matches the disk again — a save landing
+                    // before the next sync must not act on a stale index. The
+                    // next sync resumes from this consistent state (idempotent).
+                    // Bind first: the guard must drop before `put_vault`
+                    // locks the same mutex (an if-let scrutinee guard stays
+                    // alive through the body -> re-entrant std Mutex lock =
+                    // self-deadlock that orphans the lock forever).
+                    let kept_opt = st.vault.lock().unwrap().clone();
+                    if let Some(mut kept) = kept_opt {
+                        match kept.scan_and_repair() {
+                            Ok(()) => st.put_vault(kept),
+                            Err(se) => tracing::warn!("post-failure rescan: {se}"),
+                        }
+                    }
                     break;
                 }
             }
@@ -407,7 +424,20 @@ fn start_p2p(
                     last_r.store(now_secs(), Ordering::SeqCst);
                     let _ = app_r.emit("notes-changed", ());
                 }
-                Err(e) => tracing::warn!("P2P sync failed: {e}"),
+                Err(e) => {
+                    tracing::warn!("P2P sync failed: {e}");
+                    // P1-6: as on the initiator side — a failed sync may have
+                    // left the disk half-updated. Re-scan the kept vault so
+                    // the in-memory index matches the disk before the next
+                    // save/sync acts on it.
+                    let kept_opt = vaults_r.lock().unwrap().clone();
+                    if let Some(mut kept) = kept_opt {
+                        match kept.scan_and_repair() {
+                            Ok(()) => *vaults_r.lock().unwrap() = Some(kept),
+                            Err(se) => tracing::warn!("post-failure rescan: {se}"),
+                        }
+                    }
+                }
             }
         }
     });
@@ -1045,6 +1075,28 @@ pub async fn resolve_conflict(
     Ok(())
 }
 
+/// Restore the version the note held before its most recent replacement
+/// (the local snapshot, P1-5). The restore is a regular local edit: it gets
+/// a fresh HLC and is pushed to the peers like any save. `None` when the
+/// note was never overwritten.
+#[tauri::command]
+pub async fn restore_previous_version(
+    app: AppHandle,
+    uuid: String,
+) -> Result<Option<NoteSummary>, String> {
+    let st = (*app.state::<AppState>()).clone();
+    let _gate = st.sync_gate.lock().await;
+    let mut v = vault_or_err(&st)?;
+    let u: Uuid = uuid.parse::<Uuid>().map_err(|e| e.to_string())?;
+    let restored = v.restore_previous(&u).map_err(|e| e.to_string())?;
+    st.put_vault(v);
+    let _ = app.emit("notes-changed", ());
+    if restored.is_some() {
+        schedule_push(app, st.clone());
+    }
+    Ok(restored)
+}
+
 #[tauri::command]
 pub fn backlinks(app: AppHandle, uuid: String) -> Result<Vec<Backlink>, String> {
     let st = (*app.state::<AppState>()).clone();
@@ -1421,7 +1473,19 @@ pub async fn sync_with(app: AppHandle, peer: PeerInfo) -> Result<P2pSyncReport, 
                 )
                 .await;
             }
-            Err(e) => return Err(e),
+            Err(e) => {
+                // P1-6: a failed sync may have left the disk half-updated.
+                // Re-scan the kept vault so the in-memory index matches the
+                // disk before surfacing the error to the UI.
+                let kept_opt = st.vault.lock().unwrap().clone();
+                if let Some(mut kept) = kept_opt {
+                    match kept.scan_and_repair() {
+                        Ok(()) => st.put_vault(kept),
+                        Err(se) => tracing::warn!("post-failure rescan: {se}"),
+                    }
+                }
+                return Err(e);
+            }
         }
     }
 }

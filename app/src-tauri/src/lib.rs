@@ -139,6 +139,7 @@ pub fn run() {
             commands::list_conflicts,
             commands::conflict_content,
             commands::resolve_conflict,
+            commands::restore_previous_version,
             commands::force_close
         ])
         .run(tauri::generate_context!())

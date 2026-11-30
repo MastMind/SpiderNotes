@@ -416,6 +416,14 @@ jobs:
     permissions:
       contents: write
     steps:
+      # checkout into a subdirectory: the release job's workspace root holds
+      # the downloaded artifacts/ and the staged upload/ (untracked). A
+      # checkout at the root re-writes the workspace and wiped upload/
+      # (assets went missing). Checking out into repo/ keeps the root clean.
+      - uses: actions/checkout@v4
+        with:
+          path: repo
+
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
@@ -439,38 +447,46 @@ jobs:
           fi
           echo "will publish $count file(s)"
 
+      - name: Generate release notes from CHANGELOG.md
+        # Release body = the CHANGELOG.md section for the tagged version,
+        # followed by the static artifact/usage template. If the changelog
+        # has no section for this tag, fall back to the generic notes (with
+        # a warning) instead of failing the release.
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          SECTION=""
+          if [ -f repo/CHANGELOG.md ]; then
+            # section = the "## [<version>]" heading plus everything up to
+            # the next "## [" heading
+            SECTION=$(awk -v ver="[$VERSION]" '
+              /^## \[/ { insec = ($2 == ver); if (insec) print; next }
+              insec { print }
+            ' repo/CHANGELOG.md)
+          fi
+          {
+            echo "**Alpha release.** Local-first Markdown notes with P2P sync over your home network — no cloud."
+            echo
+            if [ -n "$SECTION" ]; then
+              printf '%s\n\n' "$SECTION"
+            else
+              echo "::warning::CHANGELOG.md has no section for [$VERSION] — generic notes only"
+            fi
+            cat repo/.github/release-notes-template.md
+          } > release-notes.md
+          echo "=== release notes ==="
+          cat release-notes.md
+          # action-gh-release's `body` input does NOT support the file()
+          # function (only `files` does) — pass the multiline notes via
+          # $GITHUB_ENV instead.
+          {
+            echo "RELEASE_NOTES<<RELEASE_NOTES_EOF"
+            cat release-notes.md
+            echo "RELEASE_NOTES_EOF"
+          } >> "$GITHUB_ENV"
+
       - uses: softprops/action-gh-release@v2
         with:
           files: upload/*
           draft: false
           prerelease: true
-          body: |
-            **Alpha release.** Local-first Markdown notes with P2P sync over
-            your home network — no cloud.
-
-            Artifacts:
-            - Linux: `.deb` (x86_64 / aarch64), `.AppImage` (x86_64)
-            - Windows: `.msi` + Setup `.exe` (x86_64 / i686), Setup `.exe` (aarch64)
-            - macOS: `.dmg` (universal: Intel + Apple Silicon)
-            - Android: universal `.apk` (all ABIs)
-            - `spidernotes-server-*`: optional relay server (see below)
-
-            First run: point the app at a vault folder (empty = default
-            path). To sync two devices: open **Network & log** (gear) on each,
-            find the other device, press **Trust**, compare the device IDs,
-            then **Sync with all trusted**.
-
-            **Syncing across subnets / NAT (relay server).** When mDNS cannot
-            discover devices (different networks, VPN), run `spidernotes-server`
-            on any always-on machine:
-            `spidernotes-server --host 0.0.0.0 --port 8788 --secret "…"`
-            Then in each app: **Network & log → Server sync**, enter the host,
-            port, a room name and the server secret. Devices that pick the same
-            room name see each other and sync through the server (rooms are
-            created on first join, deleted when empty); the sync itself stays
-            end-to-end encrypted (the server only relays ciphertext and never
-            sees note contents). Inspect the server with
-            `nc 127.0.0.1 8789` (rooms / members / stats). mDNS keeps working
-            in parallel — direct connections always take priority.
-
-            This is an alpha — expect rough edges. Back up your vault.
+          body: ${{ env.RELEASE_NOTES }}

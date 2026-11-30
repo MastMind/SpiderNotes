@@ -142,6 +142,7 @@ export function NotesTree({
   onMoveNote,
   onDeleteNote,
   onRenameNote,
+  onRestoreNote,
   onMoveFolder,
   deviceNames,
   conflictCount,
@@ -165,6 +166,8 @@ export function NotesTree({
   onMoveNote: (uuid: string, destDir: string | null) => void;
   onDeleteNote: (uuid: string) => void;
   onRenameNote: (uuid: string) => void;
+  /** Restore the version the note held before its last replacement. */
+  onRestoreNote: (uuid: string) => void;
   /** Drag a folder into another one ("" = vault root). */
   onMoveFolder: (oldPath: string, destDir: string) => void;
 }) {
@@ -653,6 +656,7 @@ export function NotesTree({
           onMoveNote={onMoveNote}
           onDeleteNote={onDeleteNote}
           onRenameNote={onRenameNote}
+          onRestoreNote={onRestoreNote}
         />
       )}
     </div>
@@ -678,6 +682,7 @@ function ContextMenu({
   onMoveNote,
   onDeleteNote,
   onRenameNote,
+  onRestoreNote,
 }: {
   menu: Menu;
   folders: string[];
@@ -689,6 +694,7 @@ function ContextMenu({
   onMoveNote: (uuid: string, destDir: string | null) => void;
   onDeleteNote: (uuid: string) => void;
   onRenameNote: (uuid: string) => void;
+  onRestoreNote: (uuid: string) => void;
 }) {
   const x = Math.max(4, Math.min(menu.x, window.innerWidth - 200));
   const y = Math.max(4, Math.min(menu.y, window.innerHeight - 280));
@@ -711,6 +717,10 @@ function ContextMenu({
       },
       { label: "New folder here", run: () => onNewFolder(parentDir) },
       { label: "Rename", run: () => onRenameNote(n.uuid) },
+      {
+        label: "Restore previous version",
+        run: () => onRestoreNote(n.uuid),
+      },
       { label: "Delete note", danger: true, run: () => onDeleteNote(n.uuid) },
     ];
   } else if (menu.kind === "moveTo") {

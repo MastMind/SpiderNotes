@@ -206,7 +206,19 @@ fn spawn_server_responder(
                 st.put_vault(vault);
                 let _ = app.emit("notes-changed", ());
             }
-            Err(e) => tracing::warn!("relay sync with {devid} failed: {e}"),
+            Err(e) => {
+                tracing::warn!("relay sync with {devid} failed: {e}");
+                // P1-6: as on the other sync paths — a failed sync may have
+                // left the disk half-updated. Re-scan the kept vault so the
+                // in-memory index matches the disk before the next save/sync.
+                let kept_opt = st.vault.lock().unwrap().clone();
+                if let Some(mut kept) = kept_opt {
+                    match kept.scan_and_repair() {
+                        Ok(()) => st.put_vault(kept),
+                        Err(se) => tracing::warn!("post-failure rescan: {se}"),
+                    }
+                }
+            }
         }
     });
 }

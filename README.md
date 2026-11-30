@@ -4,16 +4,21 @@ Local-first Markdown notes with peer-to-peer sync over your home network.
 No cloud, no server: notes are plain `.md` files in a folder you choose, and
 they sync directly between your devices.
 
-> **Status: alpha.** v0.1.0 is the first alpha release — the core flow
-> (notes, editor, P2P sync, Android background sync) works, but expect rough
-> edges, possible data-loss footguns, and changing behavior. Back up your
-> vault before trusting it with anything important.
+> **Status: alpha.** v0.5.0 is the sync data-integrity release: every known
+> silent-data-loss path in the sync engine is closed, and when the app is
+> unsure which version of a note to keep, it keeps both (see
+> [CHANGELOG.md](CHANGELOG.md)). Expect rough edges elsewhere and changing
+> behavior. Back up your vault before trusting it with anything important.
 
 ## Features
 
 - Plain Markdown files in a folder of your choice (a "vault") — the files
   stay readable without the app
 - Editor with live Markdown preview (one click to raw source)
+- Rich media in notes: images / audio / video, drag-and-drop import, synced
+  between devices (opt-in per device)
+- Per-note encryption: lock / unlock individual notes, the key lives in
+  memory only
 - `[[wikilinks]]`, `#tags`, backlinks
 - Search, tag filter, and folders: create / rename / delete them, drag &
   drop notes between folders (right-click or long-press for the menu, edge
@@ -21,6 +26,13 @@ they sync directly between your devices.
 - P2P sync between devices: mDNS discovery on the LAN plus an optional
   relay server for devices mDNS cannot find (different subnets, NAT, VPN);
   end-to-end-encrypted transport (Noise_XK) in both cases
+- Safe conflict handling: divergent edits are three-way merged, and when the
+  app cannot tell which version to keep, it keeps both and lets you resolve
+  in the conflict panel — nothing is ever silently discarded
+- **Restore previous version** (note context menu): the version replaced by
+  a save, a merge or a sync is kept locally and can be brought back
+- Robust sync for large vaults: the per-session payload is capped, so a big
+  vault converges in chunks instead of timing out mid-transfer
 - Manual trust: nothing syncs until you compare device IDs and trust each
   device on both sides
 - Autosave with a configurable delay, dark/light themes
@@ -107,8 +119,12 @@ directly, the direct connection is preferred.
   and never sees note content (the shared secret authenticates access via an
   HMAC challenge and is never transmitted).
 - **Merge** — every note has a Hybrid Logical Clock (HLC) timestamp and a
-  content hash. Conflicts resolve last-writer-wins per note; deletions are
-  synced as tombstones.
+  content hash. Divergent edits are combined with a three-way merge; when
+  the app cannot decide which divergent version to keep, it records a
+  conflict and keeps both instead of auto-picking one (last-writer-wins only
+  applies to non-divergent updates). Before any note replacement the
+  previous version is saved to a local snapshot ("Restore previous
+  version"). Deletions are synced as tombstones.
 - **Trust** — sync is explicit. Only mutually trusted device IDs exchange
   data; unknown devices can see you on the network but cannot sync.
 
@@ -119,6 +135,8 @@ Full protocol specification: [`docs/protocol.md`](docs/protocol.md).
 - No third party ever sees your notes: sync is end-to-end encrypted. With the
   optional relay server, the server only forwards ciphertext between room
   members — it cannot read notes and never learns the room secret.
+- Notes can additionally be encrypted at rest per note (lock/unlock); the
+  decryption key is held in memory only while the note is unlocked.
 - Trust is by device ID — always compare the full ID on both screens before
   confirming.
 - The vault folder and the device identity live on your machine only.
@@ -156,6 +174,7 @@ Layout:
 | `crates/server` | `spidernotes-server` relay binary (room-based, E2E opaque) |
 | `plugins/fgservice` | Android foreground-service plugin (background sync) |
 | `docs/` | protocol specification |
+| `CHANGELOG.md` | release notes; the GitHub release body is generated from it by CI |
 
 ## License
 

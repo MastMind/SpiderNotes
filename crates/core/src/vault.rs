@@ -248,15 +248,19 @@ impl Vault {
         if existing.is_none() && is_hidden_path(&rel) {
             bail!("note names cannot start with '.'");
         }
-        let uuid = existing.map(|s| s.uuid).unwrap_or_else(Uuid::new_v4);
+        let uuid = existing.as_ref().map(|s| s.uuid).unwrap_or_else(Uuid::new_v4);
 
         let with_id = frontmatter::ensure_id(content, &uuid.to_string());
         let abs = self.abs_path(&rel);
+        if existing.is_some() {
+            // P1-5: the note already exists — keep its previous version
+            self.save_snapshot(&uuid, &abs, &with_id);
+        }
         if let Some(parent) = abs.parent() {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("mkdir {}", parent.display()))?;
         }
-        std::fs::write(&abs, with_id.as_bytes())
+        atomic_write(&abs, with_id.as_bytes())
             .with_context(|| format!("write {}", abs.display()))?;
 
         let (title, preview) = crate::note::title_preview(content);
@@ -291,6 +295,8 @@ impl Vault {
         if abs.exists() {
             std::fs::remove_file(&abs).with_context(|| format!("rm {}", abs.display()))?;
         }
+        // a deleted note has no restorable previous version (P1-5)
+        let _ = std::fs::remove_file(self.snapshot_path(uuid));
         // the folder is intentionally kept when it becomes empty (same as
         // right after creation); the user removes it explicitly if wanted
         let hlc = self.next_clock();
@@ -335,6 +341,16 @@ impl Vault {
         if is_hidden_path(&new_rel) {
             bail!("note names cannot start with '.'");
         }
+        // P0-4: refuse to rename onto a path already held by a DIFFERENT live
+        // note — applying it would silently destroy that note.
+        if self
+            .index
+            .notes
+            .values()
+            .any(|s2| s2.path == new_rel && s2.uuid != *uuid && !s2.deleted)
+        {
+            bail!("cannot rename onto '{new_rel}': a note is already there");
+        }
         let old_abs = self.abs_path(&s.path);
         let new_abs = self.abs_path(&new_rel);
         // resolve the title rewrite (and its encrypted-note guard) BEFORE
@@ -360,7 +376,7 @@ impl Vault {
         let hlc = self.next_clock();
         let (title, preview, hash, assets) = match &title_rewrite {
             Some(content) => {
-                std::fs::write(&new_abs, content.as_bytes())
+                atomic_write(&new_abs, content.as_bytes())
                     .with_context(|| format!("write {}", new_abs.display()))?;
                 let (title, preview) = crate::note::title_preview(content);
                 (title, preview, body_hash(content), self.assets_of(content))
@@ -554,13 +570,36 @@ impl Vault {
             .filter(|(_, s)| s.path == u.path && s.uuid != u.uuid && !s.deleted)
             .all(|(_, s)| crate::merge::a_beats_b(&incoming, s));
 
+        // P0-4 / split-path: a DIFFERENT live note already occupies u.path
+        // (a rename/move onto an occupied path, or two offline notes with the
+        // same name). Do not destroy the victim and do not silently drop the
+        // incoming one either — record the incoming version as a conflict and
+        // keep the victim live (never a silent loss). Checked BEFORE the LWW
+        // split so it applies whether the incoming version is newer or older.
+        if !u.deleted {
+            let victim = self
+                .index
+                .notes
+                .iter()
+                .find(|(_, s)| s.path == u.path && s.uuid != u.uuid && !s.deleted)
+                .map(|(_, s)| s.clone());
+            if let Some(victim) = victim {
+                if let Some(theirs) = u.content.as_deref() {
+                    self.record_conflict(u, &victim, theirs, peer_name);
+                }
+                self.absorb_clock(&u.hlc);
+                self.save_index()?; // persist the absorbed clock
+                return Ok(false);
+            }
+        }
+
         if !beats_uuid || !beats_path {
             // Loses LWW. The peer's version is stale, but it may still
             // contain edits we do not have: when both sides diverged from
             // the shared base, combine them (the merged version gets a fresh
             // HLC that beats both). A conflicting merge keeps ours live and
             // records the peer's version (threeway does that).
-            let merged = match self.threeway(u, peer_name)? {
+            let merged = match self.threeway(u, peer_name, false)? {
                 MergeOutcome::Merged(m) => Some(m),
                 _ => None,
             };
@@ -602,6 +641,23 @@ impl Vault {
         // vault open.
         let prev = self.index.notes.get(&u.uuid).cloned();
         if u.deleted {
+            // P0-3: a delete must not silently destroy a local divergent edit.
+            // If we hold a version that diverged from the shared base, preserve
+            // it in the conflict store (recoverable) before removing the file.
+            let mut preserved = false;
+            if let Some(p) = &prev {
+                if !p.deleted {
+                    if let (Ok(ours), Some(base)) = (
+                        std::fs::read_to_string(self.abs_path(&p.path)),
+                        self.read_base(&p.uuid),
+                    ) {
+                        if ours != base {
+                            self.record_conflict(u, p, &ours, peer_name);
+                            preserved = true;
+                        }
+                    }
+                }
+            }
             let abs = self.abs_path(&u.path);
             if abs.exists() {
                 let _ = std::fs::remove_file(&abs);
@@ -609,24 +665,36 @@ impl Vault {
             // emptied folders are kept (same as on the sender)
             self.index.notes.insert(u.uuid, incoming);
             // a deleted note has no shared base and no pending conflicts
+            // (except one we just preserved above)
             self.remove_base(&u.uuid);
-            self.conflicts.clear_for_note(&u.uuid);
+            if !preserved {
+                self.conflicts.clear_for_note(&u.uuid);
+            }
             self.conflicts.save()?;
         } else {
             let content = u
                 .content
                 .as_deref()
                 .ok_or_else(|| anyhow::anyhow!("update for {} has no content", u.uuid))?;
-            match self.threeway(u, peer_name)? {
-                // We did not diverge (no base, or we still hold the shared
-                // version): adopt the peer's version verbatim with its HLC.
-                MergeOutcome::AsIs | MergeOutcome::None => {
+            match self.threeway(u, peer_name, true)? {
+                // The note is new for us, we still hold the shared base, or it
+                // is a clean move: adopt the peer's version verbatim with its
+                // HLC. We have nothing unique to lose.
+                MergeOutcome::Adopt => {
                     let with_id = frontmatter::ensure_id(content, &u.uuid.to_string());
+                    if let Some(p) = &prev {
+                        if !p.deleted {
+                            // P1-5: the peer's version replaces our copy —
+                            // keep the replaced version (it may sit at the
+                            // old path when this is a move)
+                            self.save_snapshot(&u.uuid, &self.abs_path(&p.path), &with_id);
+                        }
+                    }
                     let abs = self.abs_path(&u.path);
                     if let Some(parent) = abs.parent() {
                         std::fs::create_dir_all(parent)?;
                     }
-                    std::fs::write(&abs, with_id.as_bytes())?;
+                    atomic_write(&abs, with_id.as_bytes())?;
                     incoming.hash = u.hash.clone().unwrap_or_else(|| body_hash(content));
                     (incoming.title, incoming.preview) = crate::note::title_preview(content);
                     incoming.encrypted = frontmatter::is_encrypted(content);
@@ -635,8 +703,10 @@ impl Vault {
                     // already existed locally (refresh_assets fixes the rest)
                     incoming.assets = self.assets_of(content);
                     self.index.notes.insert(u.uuid, incoming);
-                    // both sides now share exactly this version
-                    self.write_base(&u.uuid, content)?;
+                    // both sides now share exactly this version (store the
+                    // base as the on-disk content, frontmatter included, so it
+                    // always matches the file the three-way merge reads)
+                    self.write_base(&u.uuid, &with_id)?;
                 }
                 // Both sides diverged and the merge combined them: write the
                 // merged content under a fresh HLC (the clock already absorbed
@@ -644,11 +714,18 @@ impl Vault {
                 MergeOutcome::Merged(m) => {
                     let hlc = self.next_clock();
                     let with_id = frontmatter::ensure_id(&m, &u.uuid.to_string());
+                    if let Some(p) = &prev {
+                        if !p.deleted {
+                            // P1-5: the merge result replaces our pre-merge
+                            // version — keep it
+                            self.save_snapshot(&u.uuid, &self.abs_path(&p.path), &with_id);
+                        }
+                    }
                     let abs = self.abs_path(&u.path);
                     if let Some(parent) = abs.parent() {
                         std::fs::create_dir_all(parent)?;
                     }
-                    std::fs::write(&abs, with_id.as_bytes())?;
+                    atomic_write(&abs, with_id.as_bytes())?;
                     let (title, preview) = crate::note::title_preview(&m);
                     self.index.notes.insert(
                         u.uuid,
@@ -665,13 +742,15 @@ impl Vault {
                         },
                     );
                     // the peer holds its own (line-order-equivalent) merge
-                    // result; it is the newest version both sides share
-                    self.write_base(&u.uuid, &m)?;
+                    // result; it is the newest version both sides share (store
+                    // the base as the on-disk content, frontmatter included)
+                    self.write_base(&u.uuid, &with_id)?;
                 }
-                // Overlapping edits: our version stays live, the peer's was
-                // recorded in the conflict store (never silently dropped).
-                // The update did NOT become the path winner.
-                MergeOutcome::Conflict => {
+                // Identical versions (nothing to do), or overlapping edits /
+                // an un-mergeable move (the peer's version is in the conflict
+                // store): our version stays live, nothing is written. The
+                // update did NOT become the path winner.
+                MergeOutcome::Noop | MergeOutcome::Conflict => {
                     self.save_index()?; // persist the absorbed clock
                     return Ok(false);
                 }
@@ -693,40 +772,82 @@ impl Vault {
 
     /// Three-way merge of our live version of note `u` with the incoming
     /// version, using the stored base (the last version both sides shared).
-    fn threeway(&mut self, u: &NoteUpdate, peer_name: &str) -> Result<MergeOutcome> {
+    ///
+    /// Golden rule: whenever the incoming version would overwrite a local
+    /// version we diverged on and we cannot combine them cleanly, record a
+    /// conflict (keeping both) instead of silently letting LWW pick one.
+    fn threeway(
+        &mut self,
+        u: &NoteUpdate,
+        peer_name: &str,
+        winning: bool,
+    ) -> Result<MergeOutcome> {
         let Some(p) = self.index.notes.get(&u.uuid).cloned() else {
-            return Ok(MergeOutcome::None);
+            // Unknown uuid: a new note for us — adopt it.
+            return Ok(MergeOutcome::Adopt);
         };
-        if p.deleted || p.path != u.path {
-            return Ok(MergeOutcome::None);
+        if p.deleted {
+            // We hold a tombstone (no local content to lose): resurrect.
+            return Ok(MergeOutcome::Adopt);
+        }
+        if p.path != u.path {
+            // Remote move/rename. A move cannot be three-way-merged with local
+            // edits made at the old path. If we diverged there, preserve both
+            // (conflict) — never lose the edit. Otherwise adopt the move.
+            let diverged = matches!(
+                (
+                    std::fs::read_to_string(self.abs_path(&p.path)).ok(),
+                    self.read_base(&u.uuid),
+                ),
+                (Some(ours), Some(base)) if ours != base
+            );
+            if diverged {
+                if let Some(theirs) = u.content.as_deref() {
+                    self.record_conflict(u, &p, theirs, peer_name);
+                }
+                return Ok(MergeOutcome::Conflict);
+            }
+            return Ok(MergeOutcome::Adopt);
         }
         let Some(theirs) = u.content.as_deref() else {
-            return Ok(MergeOutcome::None);
+            // A live update carries content (deletes are handled by the caller).
+            return Ok(MergeOutcome::Adopt);
         };
         let Some(base) = self.read_base(&u.uuid) else {
-            // No common base recorded: plain LWW (the pre-merge behavior).
-            return Ok(MergeOutcome::None);
+            // No common base recorded. If our content differs from the peer's
+            // we cannot three-way merge. If we would otherwise let the peer
+            // win (winner branch), preserve both (conflict) instead of a
+            // silent LWW loss. If we already win (loser branch) we keep ours
+            // anyway — no loss, so no conflict (the peer is just stale).
+            let ours = std::fs::read_to_string(self.abs_path(&p.path)).ok();
+            return match (winning, ours) {
+                (true, Some(o)) if o != theirs => {
+                    self.record_conflict(u, &p, theirs, peer_name);
+                    Ok(MergeOutcome::Conflict)
+                }
+                _ => Ok(MergeOutcome::Adopt),
+            };
         };
         let Some(ours) = std::fs::read_to_string(self.abs_path(&p.path)).ok() else {
-            return Ok(MergeOutcome::None);
+            return Ok(MergeOutcome::Adopt);
         };
         if ours == base {
             if theirs == ours {
-                return Ok(MergeOutcome::None);
+                // Identical: nothing to do.
+                return Ok(MergeOutcome::Noop);
             }
-            // We did not change since the shared version.
-            return Ok(MergeOutcome::AsIs);
+            // We did not change since the shared version: take the peer's.
+            return Ok(MergeOutcome::Adopt);
         }
-        if theirs == base {
-            // The peer sent back the shared version (stale resend).
-            return Ok(MergeOutcome::None);
-        }
-        // Encrypted notes: the content is base64 ciphertext. A three-way
-        // LINE merge of it is meaningless (and a "merged" ciphertext would
-        // decrypt to nothing), so diverged encrypted versions never
-        // auto-merge — they always become a conflict the user resolves as
-        // keep-mine / keep-theirs. (The equality checks above still let a
-        // side that didn't change adopt the other's version verbatim.)
+        // Both sides may have diverged. Note: `theirs == base` (the peer
+        // reverted to the shared version) is NOT a special case — the merge
+        // below resolves it to "keep ours", and writing ours under a fresh HLC
+        // makes the peer converge to it on the next sync.
+        //
+        // Encrypted notes: the content is base64 ciphertext. A three-way LINE
+        // merge of it is meaningless (a "merged" ciphertext would decrypt to
+        // nothing), so diverged encrypted versions never auto-merge — they
+        // always become a conflict the user resolves as keep-mine / keep-theirs.
         if frontmatter::is_encrypted(&ours)
             || frontmatter::is_encrypted(theirs)
             || frontmatter::is_encrypted(&base)
@@ -735,13 +856,10 @@ impl Vault {
             return Ok(MergeOutcome::Conflict);
         }
         match crate::threeway::merge(&base, &ours, theirs) {
-            crate::threeway::Merge::Ok(m) => {
-                if m == ours {
-                    Ok(MergeOutcome::None)
-                } else {
-                    Ok(MergeOutcome::Merged(m))
-                }
-            }
+            // A clean merge — or the merge result equals ours (the peer made no
+            // net change / its change is a subset of ours). Writing it under a
+            // fresh HLC keeps ours and makes the peer converge to it.
+            crate::threeway::Merge::Ok(m) => Ok(MergeOutcome::Merged(m)),
             crate::threeway::Merge::Conflict => {
                 self.record_conflict(u, &p, theirs, peer_name);
                 Ok(MergeOutcome::Conflict)
@@ -754,12 +872,16 @@ impl Vault {
     fn write_merged(&mut self, u: &NoteUpdate, merged: &str) -> Result<()> {
         let hlc = self.next_clock();
         let with_id = frontmatter::ensure_id(merged, &u.uuid.to_string());
+        if let Some(p) = self.index.notes.get(&u.uuid).filter(|s| !s.deleted) {
+            // P1-5: the merge result replaces our pre-merge version — keep it
+            self.save_snapshot(&u.uuid, &self.abs_path(&p.path), &with_id);
+        }
         let abs = self.abs_path(&u.path);
         if let Some(parent) = abs.parent() {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("mkdir {}", parent.display()))?;
         }
-        std::fs::write(&abs, with_id.as_bytes())?;
+        atomic_write(&abs, with_id.as_bytes())?;
         let (title, preview) = crate::note::title_preview(merged);
         self.index.notes.insert(
             u.uuid,
@@ -775,7 +897,7 @@ impl Vault {
                 assets: self.assets_of(merged),
             },
         );
-        self.write_base(&u.uuid, merged)?;
+        self.write_base(&u.uuid, &with_id)?;
         self.reconcile_path(&u.path)?;
         self.save_index()?;
         Ok(())
@@ -791,27 +913,52 @@ impl Vault {
         their_content: &str,
         peer_name: &str,
     ) {
+        let their_hash = body_hash(their_content);
+        // Already recorded (or rejected with "keep ours"): a peer re-sending
+        // the same version on every sync must not re-store it.
+        if self.conflicts.contains(&p.uuid, &their_hash) {
+            return;
+        }
         let (title, preview) = crate::note::title_preview(their_content);
         let c = Conflict {
             id: Uuid::new_v4().to_string(),
-            note_uuid: u.uuid,
+            // Key the conflict by the NOTE's uuid (the live version we keep),
+            // not the incoming update's — for a path collision the two differ.
+            note_uuid: p.uuid,
             note_path: p.path.clone(),
             peer_name: peer_name.to_string(),
             peer_id: u.hlc.device.clone(),
             created_ms: crate::hlc::now_ms(),
             our_hash: p.hash.clone(),
-            their_hash: body_hash(their_content),
+            their_hash,
             their_hlc: u.hlc.clone(),
             their_title: title,
             their_preview: preview,
         };
-        if self.conflicts.add(c.clone()) {
-            if let Err(e) = self.conflicts.write_sidecar(&c.id, their_content) {
-                tracing::warn!("cannot store conflict version {id}: {e}", id = c.id);
-            }
-            if let Err(e) = self.conflicts.save() {
-                tracing::warn!("cannot save conflict list: {e}");
-            }
+        // P1-10: store the content FIRST. A conflict entry without its
+        // content would be a silent loss — the peer's version marked "kept"
+        // but unreadable, with its dedup key blocking re-creation. When the
+        // sidecar cannot be written, do not record the conflict at all: the
+        // peer still holds this (newer) version and re-sends it on the next
+        // sync, where storage is retried.
+        if let Err(e) = self.conflicts.write_sidecar(&c.id, their_content) {
+            tracing::error!(
+                "cannot store the peer's version of {} ({peer_name}): {e} — \
+                 it stays on the peer and will be requested again on the next sync",
+                p.path
+            );
+            return;
+        }
+        if !self.conflicts.add(c.clone()) {
+            // duplicate / suppressed: drop the sidecar we just wrote
+            self.conflicts.remove_sidecar(&c.id);
+            return;
+        }
+        if let Err(e) = self.conflicts.save() {
+            // the list cannot be persisted, so the entry would be lost on the
+            // next open — roll it back (entry + sidecar) for a clean retry
+            tracing::error!("cannot save the conflict list: {e} — rolling back");
+            self.conflicts.remove(&c.id);
         }
     }
 
@@ -863,12 +1010,16 @@ impl Vault {
         self.absorb_clock(&c.their_hlc);
         let hlc = self.next_clock();
         let with_id = frontmatter::ensure_id(&content, &c.note_uuid.to_string());
+        if let Some(p) = self.index.notes.get(&c.note_uuid).filter(|s| !s.deleted) {
+            // P1-5: the peer's version replaces our live one — keep ours
+            self.save_snapshot(&c.note_uuid, &self.abs_path(&p.path), &with_id);
+        }
         let abs = self.abs_path(&path);
         if let Some(parent) = abs.parent() {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("mkdir {}", parent.display()))?;
         }
-        std::fs::write(&abs, with_id.as_bytes())?;
+        atomic_write(&abs, with_id.as_bytes())?;
         let (title, preview) = crate::note::title_preview(&content);
         self.index.notes.insert(
             c.note_uuid,
@@ -885,7 +1036,7 @@ impl Vault {
             },
         );
         self.reconcile_path(&path)?;
-        self.write_base(&c.note_uuid, &content)?;
+        self.write_base(&c.note_uuid, &with_id)?;
         self.conflicts.remove(id);
         self.conflicts.save()?;
         self.save_index()?;
@@ -898,17 +1049,56 @@ impl Vault {
         self.root.join(Index::DIR).join("base").join(uuid.to_string())
     }
 
+    /// The snapshot sidecar: the version the note held BEFORE its most recent
+    /// replacement — local "undo" protection (P1-5). `.spidernotes/snapshots/<uuid>`.
+    /// Local-only: never synced, never shared with peers.
+    fn snapshot_path(&self, uuid: &Uuid) -> PathBuf {
+        self.root.join(Index::DIR).join("snapshots").join(uuid.to_string())
+    }
+
+    /// Best-effort: before the note file at `abs` is replaced by
+    /// `new_content`, preserve its current on-disk content as the snapshot.
+    /// Skipped when nothing actually changes. A failure here never fails the
+    /// caller's write — the snapshot is a safety net, not a gate.
+    fn save_snapshot(&self, uuid: &Uuid, abs: &Path, new_content: &str) {
+        let old = match std::fs::read_to_string(abs) {
+            Ok(o) => o,
+            Err(_) => return,
+        };
+        if old == new_content {
+            return;
+        }
+        if let Err(e) = atomic_write(&self.snapshot_path(uuid), old.as_bytes()) {
+            tracing::warn!("cannot snapshot the previous version of {uuid}: {e}");
+        }
+    }
+
+    /// Restore the version the note held before its most recent replacement.
+    /// The restore is a regular local write (fresh HLC, synced like any edit),
+    /// and the just-replaced version becomes the new snapshot — so the user
+    /// can flip back and forth. `Ok(None)` when there is nothing to restore.
+    pub fn restore_previous(&mut self, uuid: &Uuid) -> Result<Option<NoteSummary>> {
+        let path = self
+            .index
+            .notes
+            .get(uuid)
+            .filter(|s| !s.deleted)
+            .map(|s| s.path.clone())
+            .ok_or_else(|| anyhow::anyhow!("unknown or deleted note {uuid}"))?;
+        let content = match std::fs::read_to_string(self.snapshot_path(uuid)) {
+            Ok(c) => c,
+            Err(_) => return Ok(None),
+        };
+        Ok(Some(self.write(&path, &content)?))
+    }
+
     fn read_base(&self, uuid: &Uuid) -> Option<String> {
         std::fs::read_to_string(self.base_path(uuid)).ok()
     }
 
     fn write_base(&self, uuid: &Uuid, content: &str) -> Result<()> {
         let p = self.base_path(uuid);
-        if let Some(parent) = p.parent() {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("mkdir {}", parent.display()))?;
-        }
-        std::fs::write(&p, content)?;
+        atomic_write(&p, content.as_bytes())?;
         Ok(())
     }
 
@@ -1044,12 +1234,11 @@ impl Vault {
             .cloned();
             let Some(existing) = existing else {
                 // a manually added file may already carry an id in its
-                // frontmatter (copied from another device) — keep it
-                let uuid = frontmatter::extract_id(&content)
-                    .and_then(|id| id.parse::<Uuid>().ok())
-                    .unwrap_or_else(Uuid::new_v4);
+                // frontmatter (copied from another device) — keep it, except
+                // a tombstoned one (P1-11)
+                let uuid = self.file_uuid(&content);
                 let with_id = frontmatter::ensure_id(&content, &uuid.to_string());
-                std::fs::write(&abs, with_id.as_bytes())?;
+                atomic_write(&abs, with_id.as_bytes())?;
                 let hlc = self.next_clock();
                 let (title, preview) = crate::note::title_preview(&content);
                 let summary = NoteSummary {
@@ -1070,11 +1259,20 @@ impl Vault {
             };
 
             if existing.deleted {
-                // file reappeared -> un-tombstone
+                // P1-11: a file reappeared where a note was DELETED. Do not
+                // auto-resurrect it: a fresh (newest) HLC would override the
+                // delete and propagate that choice to every peer. The
+                // tombstone stays (the delete wins), and the file is indexed
+                // as a NEW note (fresh identity) so the content is preserved
+                // — the user decides what to do with it (golden rule: keep
+                // both, never auto-choose).
+                let uuid = self.file_uuid(&content);
+                let with_id = frontmatter::ensure_id(&content, &uuid.to_string());
+                atomic_write(&abs, with_id.as_bytes())?;
                 let hlc = self.next_clock();
                 let (title, preview) = crate::note::title_preview(&content);
                 let summary = NoteSummary {
-                    uuid: existing.uuid,
+                    uuid,
                     path: rel.clone(),
                     hlc,
                     hash: body_hash(&content),
@@ -1084,8 +1282,38 @@ impl Vault {
                     encrypted: frontmatter::is_encrypted(&content),
                     assets: self.assets_of(&content),
                 };
-                self.index.notes.insert(existing.uuid, summary);
+                self.index.notes.insert(uuid, summary);
+                tracing::info!(
+                    "indexed reappeared file {} as a new note (the delete of {} is kept)",
+                    rel,
+                    existing.uuid
+                );
                 changed = true;
+            } else {
+                // A live note whose file changed OUTSIDE the app (another
+                // editor / cloud sync): refresh its hash and bump its clock so
+                // the edit enters the sync delta. Without this the external
+                // edit is invisible to sync and can be silently lost to a
+                // peer's newer version. (P1-8)
+                let new_hash = body_hash(&content);
+                if new_hash != existing.hash {
+                    let hlc = self.next_clock();
+                    let (title, preview) = crate::note::title_preview(&content);
+                    let summary = NoteSummary {
+                        uuid: existing.uuid,
+                        path: rel.clone(),
+                        hlc,
+                        hash: new_hash,
+                        deleted: false,
+                        title,
+                        preview,
+                        encrypted: frontmatter::is_encrypted(&content),
+                        assets: self.assets_of(&content),
+                    };
+                    self.index.notes.insert(existing.uuid, summary);
+                    tracing::info!("refreshed externally modified note {}", rel);
+                    changed = true;
+                }
             }
         }
 
@@ -1159,6 +1387,28 @@ impl Vault {
             .cloned()
     }
 
+    /// The identity a manually added / reappeared file gets. A frontmatter
+    /// id we do not know is kept (a copy from another device may legitimately
+    /// carry one); an id belonging to a note we TOMBSTONED is replaced with a
+    /// fresh one: reusing the dead identity would resurrect the delete with a
+    /// fresh (newest) HLC and propagate that choice to every peer (P1-11).
+    fn file_uuid(&self, content: &str) -> Uuid {
+        let id = frontmatter::extract_id(content).and_then(|id| id.parse::<Uuid>().ok());
+        match id {
+            Some(id)
+                if self
+                    .index
+                    .notes
+                    .get(&id)
+                    .map(|s| s.deleted)
+                    .unwrap_or(false) =>
+            {
+                Uuid::new_v4()
+            }
+            other => other.unwrap_or_else(Uuid::new_v4),
+        }
+    }
+
     fn abs_path(&self, rel: &str) -> PathBuf {
         self.root.join(rel)
     }
@@ -1170,16 +1420,19 @@ impl Vault {
 
 /// What to do with an incoming version of a note we also hold.
 enum MergeOutcome {
-    /// Adopt the peer's version verbatim with its own HLC (we did not
-    /// diverge from the shared base — or there is no base).
-    AsIs,
-    /// Write the merged content under a fresh HLC.
+    /// Adopt the peer's version verbatim with its own HLC: the note is new
+    /// for us, we still hold the shared base, or it is a clean move. We have
+    /// nothing unique to lose.
+    Adopt,
+    /// Write the given content under a fresh HLC that beats both sides (a
+    /// clean merge, or "keep ours" when the peer made no net change — the
+    /// fresh HLC makes the peer converge to it on the next sync).
     Merged(String),
-    /// Nothing to do: not the same live note, no base, or the versions
-    /// are already identical.
-    None,
-    /// Overlapping edits: our version stays live, the peer's version was
-    /// recorded in the conflict store.
+    /// Nothing to do: the versions are already identical.
+    Noop,
+    /// Our version stays live and the peer's version was recorded in the
+    /// conflict store: overlapping edits, an un-mergeable move, or a path
+    /// collision. Never a silent loss.
     Conflict,
 }
 
@@ -1193,6 +1446,21 @@ fn is_hidden(comp: &str) -> bool {
 /// files keep working — they are read, saved, found by uuid and synced.
 pub fn is_hidden_path(rel: &str) -> bool {
     rel.split('/').any(is_hidden)
+}
+
+/// Write `data` to `path` atomically: write a temp file in the same
+/// directory, then rename it over the target. A crash or power loss mid-write
+/// leaves the PREVIOUS file intact instead of a truncated one (P1-8).
+fn atomic_write(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut tmp = path.as_os_str().to_os_string();
+    tmp.push(format!(".tmp-{}", std::process::id()));
+    let tmp = std::path::PathBuf::from(tmp);
+    std::fs::write(&tmp, data)?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
 }
 
 /// Normalize a relative path: strip leading `/`, use `/` separators, forbid `..`.
@@ -1340,65 +1608,69 @@ mod tests {
     }
 
     #[test]
-    fn split_path_converges_to_single_winner() {
+    fn split_path_becomes_conflict_not_silent_loss() {
         // Two disconnected devices create the same path with different uuids
-        // (the "triangle" split). After exchanging updates, both must end up
-        // with exactly ONE live note at the path: the later write.
+        // (the "triangle" split). Instead of one silently winning and the
+        // other being destroyed, each device keeps its OWN live note and
+        // records the peer's version as a conflict (never a silent loss).
         let (mut a, ga) = mk_vault();
         let sa = a.write("shared.md", "A version").unwrap();
         std::thread::sleep(std::time::Duration::from_millis(20));
         let (mut b, gb) = mk_vault();
         let sb = b.write("shared.md", "B version").unwrap();
         assert_ne!(sa.uuid, sb.uuid);
-        assert!(sb.hlc > sa.hlc);
 
-        // exchange each other's notes
+        // a receives b's note at the same path: a keeps its own live and
+        // records b's version as a conflict
         a.apply_update(&sb.to_update(Some("B version".into())), "b").unwrap();
-        b.apply_update(&sa.to_update(Some("A version".into())), "a").unwrap();
-
-        for (v, dir) in [(&a, &ga.0), (&b, &gb.0)] {
-            let live_at_path: Vec<NoteSummary> = v
-                .live_notes()
-                .into_iter()
-                .filter(|n| n.path == "shared.md")
-                .collect();
-            assert_eq!(live_at_path.len(), 1, "one live note per path");
-            assert_eq!(live_at_path[0].uuid, sb.uuid, "later write wins");
-            // the loser uuid is a tombstone
-            assert!(v.get(&sa.uuid).unwrap().deleted);
-            // the file holds the winner's content
-            let raw = std::fs::read_to_string(dir.join("shared.md")).unwrap();
-            assert!(raw.contains("B version"));
-        }
-
-        // a late, even older version of the loser must not resurrect it
-        assert!(!a
-            .apply_update(&sa.to_update(Some("A version late".into())), "a")
-            .unwrap());
-        assert!(a.get(&sa.uuid).unwrap().deleted);
+        assert!(!a.get(&sa.uuid).unwrap().deleted, "a's note must stay live");
         assert_eq!(
             a.live_notes().iter().filter(|n| n.path == "shared.md").count(),
             1
         );
+        assert!(
+            std::fs::read_to_string(ga.0.join("shared.md"))
+                .unwrap()
+                .contains("A version"),
+            "a's content must survive"
+        );
+        let ca = a.conflicts();
+        assert_eq!(ca.len(), 1, "peer's version recorded as a conflict");
+        assert_eq!(ca[0].note_uuid, sa.uuid, "conflict keyed by the live note");
+        assert!(a.conflict_content(&ca[0].id).unwrap().contains("B version"));
+
+        // symmetric for b
+        b.apply_update(&sa.to_update(Some("A version".into())), "a").unwrap();
+        assert!(!b.get(&sb.uuid).unwrap().deleted, "b's note must stay live");
+        assert!(
+            std::fs::read_to_string(gb.0.join("shared.md"))
+                .unwrap()
+                .contains("B version"),
+            "b's content must survive"
+        );
+        let cb = b.conflicts();
+        assert_eq!(cb.len(), 1);
+        assert_eq!(cb[0].note_uuid, sb.uuid);
+        assert!(b.conflict_content(&cb[0].id).unwrap().contains("A version"));
     }
 
     #[test]
-    fn delete_kills_whole_path() {
-        // deleting either uuid of a split path kills the path
+    fn delete_note_with_pending_conflict_clears_it() {
+        // A and B create the same path (split -> conflict on A). Deleting A's
+        // own note removes the file and clears the now-moot conflict.
         let (mut a, ga) = mk_vault();
         let sa = a.write("shared.md", "A version").unwrap();
         std::thread::sleep(std::time::Duration::from_millis(20));
-        let (mut b, gb) = mk_vault();
+        let (mut b, _gb) = mk_vault();
         let sb = b.write("shared.md", "B version").unwrap();
         a.apply_update(&sb.to_update(Some("B version".into())), "b").unwrap();
-        // A has both uuids live->reconciled to sb; delete the LOSER uuid
+        assert_eq!(a.conflicts().len(), 1, "split became a conflict");
+        // deleting A's own note removes the file and clears the conflict
         a.delete(&sa.uuid).unwrap();
         let raw = std::fs::read_to_string(ga.0.join("shared.md"));
-        assert!(raw.is_err(), "file gone after deleting any uuid of the path");
-        assert!(a.get(&sb.uuid).unwrap().deleted);
-
-        let _ = b;
-        let _ = gb;
+        assert!(raw.is_err(), "file gone after delete");
+        assert!(a.get(&sa.uuid).unwrap().deleted);
+        assert!(a.conflicts().is_empty(), "moot conflict cleared on delete");
     }
 
     #[test]
@@ -1987,5 +2259,385 @@ mod tests {
         assert!(!v.get(&id).unwrap().deleted);
         // the scanner still covers the legacy dir
         assert_eq!(v.asset_report(&[]).files.len(), 1);
+    }
+
+    /// Golden rule: a diverged local version must never be silently destroyed.
+    /// True if `needle` is still recoverable — in a live note file or in a
+    /// stored conflict version.
+    fn recoverable(v: &Vault, needle: &str) -> bool {
+        for n in v.live_notes() {
+            if let Ok(c) = std::fs::read_to_string(v.root().join(&n.path)) {
+                if c.contains(needle) {
+                    return true;
+                }
+            }
+        }
+        for c in v.conflicts() {
+            if let Ok(ct) = v.conflict_content(&c.id) {
+                if ct.contains(needle) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    #[test]
+    fn peer_reverting_to_base_must_not_erase_our_divergent_edit() {
+        // P0-1: base=v0. A diverges to v1. B edits then reverts (content back
+        // to v0) and its save mints a NEWER HLC. A's divergent edit must
+        // survive: the three-way result of (base, ours=v1, theirs==base) is ours.
+        let (mut a, ga) = mk_vault();
+        let _s = a.write("n.md", "a\nb\nc").unwrap();
+        let (mut b, gb) = mk_vault();
+        share(&mut a, &mut b, "n.md");
+
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        a.write("n.md", "a\nB1\nc").unwrap(); // A diverges
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let sb = b.write("n.md", "a\nb\nc").unwrap(); // B reverts to base, newer HLC
+
+        let theirs = std::fs::read_to_string(gb.0.join("n.md")).unwrap();
+        let _applied = a.apply_update(&sb.to_update(Some(theirs)), "b").unwrap();
+        let ours = std::fs::read_to_string(ga.0.join("n.md")).unwrap();
+        assert!(
+            ours.contains("B1"),
+            "A's divergent edit was silently erased by B's revert to base: {ours:?}"
+        );
+    }
+
+    #[test]
+    fn rename_must_not_erase_concurrent_edit() {
+        // P0-2: base=v0 at x.md. B edits x.md. A renames x.md -> y.md with a
+        // NEWER HLC. A move cannot be three-way-merged with an edit, so when B
+        // applies the rename B's concurrent edit must be preserved (conflict),
+        // not silently destroyed.
+        let (mut a, _ga) = mk_vault();
+        let s = a.write("x.md", "a\nb\nc").unwrap();
+        let (mut b, _gb) = mk_vault();
+        share(&mut a, &mut b, "x.md");
+
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        b.write("x.md", "a\nBedit\nc").unwrap(); // B edits (older HLC)
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let ra = a.rename(&s.uuid, "y.md", None).unwrap(); // A renames (newer HLC)
+
+        let a_content = std::fs::read_to_string(a.root().join("y.md")).unwrap();
+        let _applied = b.apply_update(&ra.to_update(Some(a_content)), "a").unwrap();
+        assert!(
+            recoverable(&b, "Bedit"),
+            "B's concurrent edit was silently destroyed by A's newer rename"
+        );
+    }
+
+    #[test]
+    fn delete_must_not_erase_concurrent_edit() {
+        // P0-3: base=v0. A edits (older HLC). B deletes (newer HLC). When A
+        // applies B's newer delete, A's concurrent edit must be preserved
+        // (delete-vs-edit keeps the edit), not silently destroyed.
+        let (mut a, _ga) = mk_vault();
+        let s = a.write("x.md", "a\nb\nc").unwrap();
+        let (mut b, _gb) = mk_vault();
+        share(&mut a, &mut b, "x.md");
+
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        a.write("x.md", "a\nAedit\nc").unwrap(); // A edits (older HLC)
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let db = b.delete(&s.uuid).unwrap(); // B deletes (newer HLC)
+
+        let _applied = a.apply_update(&db.to_update(None), "b").unwrap();
+        assert!(
+            recoverable(&a, "Aedit"),
+            "A's concurrent edit was silently destroyed by B's newer delete"
+        );
+    }
+
+    #[test]
+    fn rename_onto_occupied_path_must_not_destroy_victim() {
+        // P0-4: B has a live note at work/ideas.md (uuid B). A renames its own
+        // note onto that path with a NEWER HLC. When B applies the rename, B's
+        // existing note (the victim) must not be silently destroyed.
+        let (mut a, _ga) = mk_vault();
+        let sa = a.write("old.md", "A content").unwrap();
+        let (mut b, _gb) = mk_vault();
+        let _sb = b.write("work/ideas.md", "B content").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let ra = a.rename(&sa.uuid, "work/ideas.md", None).unwrap(); // newer HLC
+
+        let a_content = std::fs::read_to_string(a.root().join("work/ideas.md")).unwrap();
+        let _applied = b.apply_update(&ra.to_update(Some(a_content)), "a").unwrap();
+        assert!(
+            recoverable(&b, "B content"),
+            "B's note at the destination path was silently destroyed by A's rename"
+        );
+    }
+
+    #[test]
+    fn no_base_diverged_versions_become_conflict_not_silent_loss() {
+        // P1-2: a note shared WITHOUT a recorded base (pre-base sync, or a
+        // manually copied file). Both devices diverge. When the newer diverged
+        // version arrives, the older one must NOT be silently overwritten —
+        // it becomes a conflict (both preserved).
+        let (mut a, _ga) = mk_vault();
+        let sa = a.write("n.md", "line1\nline2\nline3").unwrap();
+        let (mut b, gb) = mk_vault();
+        b.apply_update(&sa.to_update(Some("line1\nline2\nline3".into())), "a").unwrap();
+        // simulate "no base" (e.g. pre-base sync): remove b's base sidecar
+        let base_path = gb.0.join(".spidernotes").join("base").join(sa.uuid.to_string());
+        let _ = std::fs::remove_file(&base_path);
+
+        // both diverge on different lines; b's edit is newer
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        a.write("n.md", "Aline1\nline2\nline3").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let sb = b.write("n.md", "line1\nline2\nBline3").unwrap();
+
+        // a receives b's newer diverged version: no base -> conflict, not a
+        // silent LWW overwrite of a's edit
+        let theirs = std::fs::read_to_string(gb.0.join("n.md")).unwrap();
+        let _applied = a.apply_update(&sb.to_update(Some(theirs)), "b").unwrap();
+        assert!(
+            recoverable(&a, "Aline1"),
+            "a's diverged edit was silently lost (no base -> LWW overwrite)"
+        );
+    }
+
+    #[test]
+    fn scan_refreshes_hash_of_externally_modified_file() {
+        // P1-8: a note edited OUTSIDE the app (another editor / cloud sync)
+        // must be detected by scan_and_repair: its hash must be refreshed so
+        // the edit is pushed to peers instead of being silently lost.
+        let (mut v, g) = mk_vault();
+        let s = v.write("n.md", "original content").unwrap();
+        let hash_before = s.hash.clone();
+        // externally modify the file
+        std::fs::write(g.0.join("n.md"), "externally modified content").unwrap();
+        v.scan_and_repair().unwrap();
+        let s2 = v.get(&s.uuid).unwrap();
+        assert_ne!(
+            s2.hash, hash_before,
+            "scan must refresh the hash of an externally modified live note"
+        );
+    }
+
+    #[test]
+    fn overwrite_snapshots_previous_version_and_restores_it() {
+        // P1-5: when a note is overwritten by a local save, the previous
+        // version is kept as a local snapshot and restore_previous brings it
+        // back (the safety net for "I pasted over the whole note").
+        let (mut v, _g) = mk_vault();
+        let s1 = v.write("n.md", "version one").unwrap();
+        let s2 = v.write("n.md", "version two").unwrap();
+        assert_eq!(s1.uuid, s2.uuid);
+        let restored = v
+            .restore_previous(&s2.uuid)
+            .unwrap()
+            .expect("a snapshot of the replaced version must exist");
+        assert_eq!(
+            restored.hash, s1.hash,
+            "restore must bring back exactly the previous version"
+        );
+        let n = v.read(&s2.uuid).unwrap();
+        assert!(
+            n.content.contains("version one"),
+            "restored content must be the previous one"
+        );
+    }
+
+    #[test]
+    fn new_note_has_nothing_to_restore() {
+        let (mut v, _g) = mk_vault();
+        let s = v.write("n.md", "first and only version").unwrap();
+        assert!(
+            v.restore_previous(&s.uuid)
+                .unwrap()
+                .is_none(),
+            "a note that was never overwritten has no previous version"
+        );
+    }
+
+    #[test]
+    fn remote_adopt_snapshots_replaced_version() {
+        // P1-5: a peer's version replacing our copy (adopt) must also leave
+        // the replaced version restorable.
+        let (mut a, _ga) = mk_vault();
+        let s = a.write("n.md", "shared base version").unwrap();
+        let (mut b, gb) = mk_vault();
+        share(&mut a, &mut b, "n.md");
+
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let sb = b.write("n.md", "peer's new version").unwrap();
+        let theirs = std::fs::read_to_string(gb.0.join("n.md")).unwrap();
+        // A is still on the shared base -> it adopts B's version
+        a.apply_update(&sb.to_update(Some(theirs)), "b").unwrap();
+        assert_ne!(
+            a.get(&s.uuid).unwrap().hash, s.hash,
+            "adopt must actually replace the content"
+        );
+        let restored = a
+            .restore_previous(&s.uuid)
+            .unwrap()
+            .expect("adopt must snapshot the version it replaced");
+        assert_eq!(restored.hash, s.hash);
+    }
+
+    #[test]
+    fn merged_result_snapshots_pre_merge_version() {
+        // P1-5: a clean three-way merge replaces our pre-merge version —
+        // that version must be restorable.
+        let (mut a, ga) = mk_vault();
+        let s = a.write("n.md", "l1\nl2\nl3").unwrap();
+        let (mut b, gb) = mk_vault();
+        share(&mut a, &mut b, "n.md");
+
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let sa2 = a.write("n.md", "A1\nl2\nl3").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let sb = b.write("n.md", "l1\nl2\nB3").unwrap();
+
+        let theirs = std::fs::read_to_string(gb.0.join("n.md")).unwrap();
+        a.apply_update(&sb.to_update(Some(theirs)), "b").unwrap();
+        let merged = std::fs::read_to_string(ga.0.join("n.md")).unwrap();
+        assert!(merged.contains("A1") && merged.contains("B3"), "{merged}");
+        let restored = a
+            .restore_previous(&s.uuid)
+            .unwrap()
+            .expect("the merge must snapshot our pre-merge version");
+        assert_eq!(restored.hash, sa2.hash);
+    }
+
+    #[test]
+    fn reappeared_file_does_not_resurrect_deleted_note() {
+        // P1-11: a deleted note's file reappears on disk (stale cloud copy,
+        // backup restore, manual re-copy). Auto-resurrecting it with a fresh
+        // (newest) HLC would override the delete and propagate that choice to
+        // every peer. Instead (golden rule: keep both): the tombstone stays
+        // (the delete wins) and the file is indexed as a NEW note — the
+        // content is preserved, nothing is auto-chosen for the old identity.
+        let (mut v, g) = mk_vault();
+        let s = v.write("n.md", "deleted note content").unwrap();
+        let file_before = std::fs::read_to_string(g.0.join("n.md")).unwrap();
+        v.delete(&s.uuid).unwrap();
+        assert!(v.get(&s.uuid).unwrap().deleted);
+
+        // a stale copy of the deleted file (id in the frontmatter included)
+        // reappears at the same path
+        std::fs::write(g.0.join("n.md"), &file_before).unwrap();
+        v.scan_and_repair().unwrap();
+
+        assert!(
+            v.get(&s.uuid).unwrap().deleted,
+            "the tombstone must survive: the delete is not auto-overridden"
+        );
+        let live: Vec<_> = v
+            .live_notes()
+            .into_iter()
+            .filter(|n| n.path == "n.md")
+            .collect();
+        assert_eq!(
+            live.len(),
+            1,
+            "the reappeared file is kept — as a new note"
+        );
+        assert_ne!(live[0].uuid, s.uuid, "the dead identity is not reused");
+        assert!(v
+            .read(&live[0].uuid)
+            .unwrap()
+            .content
+            .contains("deleted note content"));
+    }
+
+    #[test]
+    fn copy_of_deleted_file_at_new_path_gets_fresh_identity() {
+        // P1-11: a copy of a deleted note's file at a NEW path must not steal
+        // the deleted note's uuid from the frontmatter either — that would
+        // resurrect the delete with a fresh HLC under a different path.
+        let (mut v, g) = mk_vault();
+        let s = v.write("orig.md", "orig content").unwrap();
+        let file = std::fs::read_to_string(g.0.join("orig.md")).unwrap();
+        v.delete(&s.uuid).unwrap();
+
+        std::fs::create_dir_all(g.0.join("sub")).unwrap();
+        std::fs::write(g.0.join("sub/copy.md"), &file).unwrap();
+        v.scan_and_repair().unwrap();
+
+        assert!(v.get(&s.uuid).unwrap().deleted, "tombstone stays");
+        let live: Vec<_> = v
+            .live_notes()
+            .into_iter()
+            .filter(|n| n.path == "sub/copy.md")
+            .collect();
+        assert_eq!(live.len(), 1, "the copy is kept");
+        assert_ne!(live[0].uuid, s.uuid, "the dead identity is not reused");
+    }
+
+    #[test]
+    fn conflict_not_recorded_when_sidecar_cannot_be_written() {
+        // P1-10: a conflict entry without its content is a silent loss — the
+        // peer's version is marked "kept" but unreadable, and the dedup key
+        // would block re-creating it. When the sidecar cannot be written the
+        // conflict must NOT be recorded: the peer still holds the version and
+        // re-sends it on the next sync, where storage is retried.
+        let (mut a, ga) = mk_vault();
+        let _sa = a.write("n.md", "A version").unwrap();
+        let (mut b, _gb) = mk_vault();
+        let sb = b.write("n.md", "B version").unwrap();
+
+        // make the sidecar dir impossible to create (a file in the way)
+        let conf_dir = ga.0.join(".spidernotes").join("conflicts");
+        std::fs::write(&conf_dir, b"blocker").unwrap();
+
+        a.apply_update(&sb.to_update(Some("B version".into())), "b")
+            .unwrap();
+        assert!(
+            a.conflicts().is_empty(),
+            "a conflict must not be recorded when its content cannot be stored"
+        );
+        assert!(
+            std::fs::read_to_string(ga.0.join("n.md"))
+                .unwrap()
+                .contains("A version"),
+            "our live version must stay"
+        );
+
+        // the obstacle is gone: the next sync records the conflict normally
+        std::fs::remove_file(&conf_dir).unwrap();
+        a.apply_update(&sb.to_update(Some("B version".into())), "b")
+            .unwrap();
+        assert_eq!(
+            a.conflicts().len(),
+            1,
+            "the version is picked up when storage works again"
+        );
+        assert!(a
+            .conflict_content(&a.conflicts()[0].id)
+            .unwrap()
+            .contains("B version"));
+    }
+
+    #[test]
+    fn conflict_not_recorded_when_list_cannot_be_saved() {
+        // P1-10: if conflicts.json cannot be persisted, the in-memory entry
+        // would be lost on the next open (a half-recorded conflict). Roll it
+        // back — list entry AND sidecar — so the next sync retries cleanly.
+        let (mut a, ga) = mk_vault();
+        let _sa = a.write("n.md", "A version").unwrap();
+        let (mut b, _gb) = mk_vault();
+        let sb = b.write("n.md", "B version").unwrap();
+
+        // make conflicts.json impossible to write (a directory in the way)
+        std::fs::create_dir_all(ga.0.join(".spidernotes").join("conflicts.json"))
+            .unwrap();
+
+        a.apply_update(&sb.to_update(Some("B version".into())), "b")
+            .unwrap();
+        assert!(
+            a.conflicts().is_empty(),
+            "the conflict must be rolled back when the list cannot be saved"
+        );
+        let sidecars = std::fs::read_dir(ga.0.join(".spidernotes").join("conflicts"))
+            .map(|d| d.count())
+            .unwrap_or(0);
+        assert_eq!(sidecars, 0, "no orphaned sidecar left behind");
     }
 }

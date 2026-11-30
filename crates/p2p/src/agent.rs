@@ -33,6 +33,24 @@ pub struct SyncReport {
 const MAX_ASSET_FILE: u64 = 24 * 1024 * 1024;
 const MAX_ASSET_TOTAL: u64 = 36 * 1024 * 1024;
 
+/// Cap on the total payload (note contents + attached asset bytes) that ONE
+/// side streams in a single sync session. A large vault is thus split across
+/// several sessions: auto-sync re-runs on its interval and recomputes the
+/// delta from the exchanged summaries, so each completed session makes
+/// durable progress and a big vault always converges — instead of one
+/// oversized session hitting the protocol timeout and being discarded
+/// (which would starve the sync forever). (P1-7)
+pub const DEFAULT_MAX_SESSION_PAYLOAD: u64 = 16 * 1024 * 1024;
+
+/// Should this note (with the given wire size) be streamed in the current
+/// session, given how many notes/bytes were already sent? Always true for the
+/// first note — progress is guaranteed even when a single note alone exceeds
+/// the budget (that note still has to fit the transport's per-frame cap);
+/// afterwards the note must fit in the remaining budget.
+fn fits_in_session(sent: usize, sent_bytes: u64, payload: u64, budget: u64) -> bool {
+    sent == 0 || sent_bytes + payload <= budget
+}
+
 /// The media files a note should carry in its update: everything the note's
 /// summary lists (cached at write time, so no re-hashing here) that the
 /// peer's summary does not already claim with the same bytes (missing or
@@ -154,6 +172,7 @@ pub async fn sync_initiator<S>(
     remote_pub: [u8; 32],
     vault: &mut Vault,
     download_media: bool,
+    max_payload: u64,
 ) -> anyhow::Result<SyncReport>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -203,20 +222,17 @@ where
     // asset_delta only when the peer can receive media: to an older peer
     // re-sending a note for missing files would change nothing
     let delta = my_delta(&my_summaries, &their_summaries, &diverged, peer_assets);
+    // P1-7: bound this session's payload. Notes are sent in delta order until
+    // the budget is reached (always at least one, so progress is guaranteed);
+    // the remainder is sent in a later session, which recomputes the delta
+    // from the freshly exchanged summaries.
+    let mut sent = 0usize;
+    let mut sent_bytes: u64 = 0;
     for s in &delta {
         let (content, assets) = if s.deleted {
             (None, Vec::new())
         } else {
             let c = vault.read(&s.uuid)?.content;
-            // Remember the sent version as the merge base only when the peer
-            // will actually adopt it. A forced send (both sides diverged)
-            // does not move the base: the peer keeps its own version, and
-            // the old base stays the correct common ancestor. Without the
-            // sender-side base, the device that created a note would keep no
-            // base and a first divergent edit could be silently lost to LWW.
-            if !diverged.iter().any(|f| *f == s.uuid) {
-                vault.set_base(&s.uuid, &c)?;
-            }
             let a = if peer_assets {
                 attach_assets(
                     vault,
@@ -228,15 +244,36 @@ where
             };
             (Some(c), a)
         };
+        let payload: u64 = content
+            .as_ref()
+            .map(|c| c.len() as u64)
+            .unwrap_or(0)
+            + assets.iter().map(|a| a.b64.len() as u64).sum::<u64>();
+        if !fits_in_session(sent, sent_bytes, payload, max_payload) {
+            break; // budget reached: the rest goes in the next session
+        }
+        if let Some(c) = &content {
+            // Remember the sent version as the merge base only when the peer
+            // will actually adopt it. A forced send (both sides diverged)
+            // does not move the base: the peer keeps its own version, and
+            // the old base stays the correct common ancestor. Without the
+            // sender-side base, the device that created a note would keep no
+            // base and a first divergent edit could be silently lost to LWW.
+            if !diverged.iter().any(|f| *f == s.uuid) {
+                vault.set_base(&s.uuid, c)?;
+            }
+        }
         let mut update = s.to_update(content);
         if !assets.is_empty() {
             update.assets = Some(assets);
         }
         ss.send_frame(&Msg::Note { update }.encode())
             .await?;
+        sent += 1;
+        sent_bytes += payload;
     }
     ss.send_frame(&Msg::Done.encode()).await?;
-    report.sent = delta.len();
+    report.sent = sent;
 
     // receive peer delta
     loop {
@@ -264,6 +301,7 @@ pub async fn sync_responder<S>(
     vault: &mut Vault,
     trust: &TrustStore,
     download_media: bool,
+    max_payload: u64,
 ) -> anyhow::Result<SyncReport>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -312,14 +350,14 @@ where
     // diverged versions, so conflicts are recorded on both sides)
     let diverged = vault.diverged_from_base(&their_summaries);
     let delta = my_delta(&my_summaries, &their_summaries, &diverged, peer_assets);
+    // P1-7: same per-session payload bound as in sync_initiator (see there).
+    let mut sent = 0usize;
+    let mut sent_bytes: u64 = 0;
     for s in &delta {
         let (content, assets) = if s.deleted {
             (None, Vec::new())
         } else {
             let c = vault.read(&s.uuid)?.content;
-            if !diverged.iter().any(|f| *f == s.uuid) {
-                vault.set_base(&s.uuid, &c)?;
-            }
             let a = if peer_assets {
                 attach_assets(
                     vault,
@@ -331,15 +369,30 @@ where
             };
             (Some(c), a)
         };
+        let payload: u64 = content
+            .as_ref()
+            .map(|c| c.len() as u64)
+            .unwrap_or(0)
+            + assets.iter().map(|a| a.b64.len() as u64).sum::<u64>();
+        if !fits_in_session(sent, sent_bytes, payload, max_payload) {
+            break; // budget reached: the rest goes in the next session
+        }
+        if let Some(c) = &content {
+            if !diverged.iter().any(|f| *f == s.uuid) {
+                vault.set_base(&s.uuid, c)?;
+            }
+        }
         let mut update = s.to_update(content);
         if !assets.is_empty() {
             update.assets = Some(assets);
         }
         ss.send_frame(&Msg::Note { update }.encode())
             .await?;
+        sent += 1;
+        sent_bytes += payload;
     }
     ss.send_frame(&Msg::Done.encode()).await?;
-    report.sent = delta.len();
+    report.sent = sent;
 
     loop {
         match Msg::decode(&ss.recv_frame().await?)? {
@@ -382,7 +435,14 @@ where
 {
     match tokio::time::timeout(
         timeout,
-        sync_initiator(stream, identity, remote_pub, vault, download_media),
+        sync_initiator(
+            stream,
+            identity,
+            remote_pub,
+            vault,
+            download_media,
+            DEFAULT_MAX_SESSION_PAYLOAD,
+        ),
     )
     .await
     {
@@ -406,7 +466,14 @@ where
 {
     match tokio::time::timeout(
         timeout,
-        sync_responder(stream, identity, vault, trust, download_media),
+        sync_responder(
+            stream,
+            identity,
+            vault,
+            trust,
+            download_media,
+            DEFAULT_MAX_SESSION_PAYLOAD,
+        ),
     )
     .await
     {
@@ -451,8 +518,16 @@ pub fn spawn_responder(
     trust: TrustStore,
     download_media: bool,
 ) -> tokio::task::JoinHandle<anyhow::Result<SyncReport>> {
-    tokio::spawn(async move {
-        sync_responder(stream, &identity, &mut vault, &trust, download_media).await
+      tokio::spawn(async move {
+        sync_responder(
+            stream,
+            &identity,
+            &mut vault,
+            &trust,
+            download_media,
+            DEFAULT_MAX_SESSION_PAYLOAD,
+        )
+        .await
     })
 }
 
@@ -503,8 +578,15 @@ mod tests {
         let server_task = tokio::spawn(async move {
             let stream = listener.accept().await.unwrap();
             let mut b = b_clone;
-            let report =
-                sync_responder(stream, &identity_b, &mut b, &trust_b, true).await;
+            let report = sync_responder(
+                stream,
+                &identity_b,
+                &mut b,
+                &trust_b,
+                true,
+                DEFAULT_MAX_SESSION_PAYLOAD,
+            )
+            .await;
             (report, b)
         });
 
@@ -515,6 +597,7 @@ mod tests {
         pub_b,
         a,
         true,
+        DEFAULT_MAX_SESSION_PAYLOAD,
     )
     .await
     .unwrap();
@@ -543,8 +626,15 @@ mod tests {
         let server_task = tokio::spawn(async move {
             let stream = listener.accept().await.unwrap();
             let mut b = b_clone;
-            let report =
-                sync_responder(stream, &identity_b, &mut b, &trust_b, dl_b).await;
+            let report = sync_responder(
+                stream,
+                &identity_b,
+                &mut b,
+                &trust_b,
+                dl_b,
+                DEFAULT_MAX_SESSION_PAYLOAD,
+            )
+            .await;
             (report, b)
         });
 
@@ -555,6 +645,7 @@ mod tests {
             pub_b,
             a,
             dl_a,
+            DEFAULT_MAX_SESSION_PAYLOAD,
         )
         .await
         .unwrap();
@@ -673,8 +764,15 @@ mod tests {
 
         let server_task = tokio::spawn(async move {
             let stream = listener.accept().await.unwrap();
-            let report =
-                sync_responder(stream, &identity_b, &mut vault_b, &trust_b, true).await;
+            let report = sync_responder(
+                stream,
+                &identity_b,
+                &mut vault_b,
+                &trust_b,
+                true,
+                DEFAULT_MAX_SESSION_PAYLOAD,
+            )
+            .await;
             (report, vault_b)
         });
         let addr = SocketAddr::from(([127, 0, 0, 1], port));
@@ -684,6 +782,7 @@ mod tests {
             pub_b,
             &mut vault_a,
             true,
+            DEFAULT_MAX_SESSION_PAYLOAD,
         )
         .await
         .unwrap();
@@ -762,8 +861,15 @@ mod tests {
 
         let server_task = tokio::spawn(async move {
             let stream = listener.accept().await.unwrap();
-            let report =
-                sync_responder(stream, &identity_b, &mut vault_b, &trust_b, true).await;
+            let report = sync_responder(
+                stream,
+                &identity_b,
+                &mut vault_b,
+                &trust_b,
+                true,
+                DEFAULT_MAX_SESSION_PAYLOAD,
+            )
+            .await;
             (report, vault_b)
         });
         let addr = SocketAddr::from(([127, 0, 0, 1], port));
@@ -773,6 +879,7 @@ mod tests {
             pub_b,
             &mut vault_a,
             true,
+            DEFAULT_MAX_SESSION_PAYLOAD,
         )
         .await;
         let (res_b, vault_b) = server_task.await.unwrap();
@@ -813,6 +920,7 @@ mod tests {
                 [0u8; 32], // key value irrelevant: the point is the EOF
                 &mut vault_a,
                 true,
+                DEFAULT_MAX_SESSION_PAYLOAD,
             ),
         )
         .await;
@@ -896,5 +1004,117 @@ mod tests {
         );
         let on_b = vault_b.get(&s.uuid).unwrap();
         assert_eq!(on_b.assets, s.assets, "asset lists must converge");
+    }
+
+    // Like sync_once but with an explicit per-session payload budget, so a
+    // test can force a large delta to be split across several sessions.
+    async fn sync_once_budgeted(
+        a: &mut Vault,
+        b: &mut Vault,
+        max_payload: u64,
+    ) -> (SyncReport, SyncReport, Vault) {
+        let listener = SyncListener::bind_ephemeral().await.unwrap();
+        let port = listener.port();
+        let identity_a = a.device().clone();
+        let identity_b = b.device().clone();
+        let pub_b = identity_b.x25519_public;
+        let b_clone = b.clone();
+        let trust_b = TrustStore::memory();
+        trust_b.add(&identity_a.id, &identity_a.name).unwrap();
+
+        let server_task = tokio::spawn(async move {
+            let stream = listener.accept().await.unwrap();
+            let mut b = b_clone;
+            let report = sync_responder(
+                stream,
+                &identity_b,
+                &mut b,
+                &trust_b,
+                true,
+                max_payload,
+            )
+            .await;
+            (report, b)
+        });
+
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        let report_a = sync_initiator(
+            tokio::net::TcpStream::connect(addr).await.unwrap(),
+            &identity_a,
+            pub_b,
+            a,
+            true,
+            max_payload,
+        )
+        .await
+        .unwrap();
+        let (r, b) = server_task.await.unwrap();
+        let report_b = r.unwrap();
+        (report_a, report_b, b)
+    }
+
+    #[test]
+    fn fits_in_session_respects_budget_and_always_progresses() {
+        // the first note is always sent, even if it alone exceeds the budget
+        // (progress is guaranteed; it still must fit the per-frame cap)
+        assert!(fits_in_session(0, 0, 5000, 100));
+        // subsequent notes must fit in the remaining budget
+        assert!(fits_in_session(1, 10, 20, 100)); // 10 + 20 <= 100
+        assert!(!fits_in_session(1, 10, 95, 100)); // 10 + 95 > 100
+        assert!(fits_in_session(1, 10, 90, 100)); // exact fit is not "over"
+        // a stream of 10/20/30 with budget 45: send 10, 20, stop at 30
+        assert!(fits_in_session(0, 0, 10, 45));
+        assert!(fits_in_session(1, 10, 20, 45)); // 10 + 20 = 30 <= 45
+        assert!(!fits_in_session(2, 30, 30, 45)); // 30 + 30 = 60 > 45
+    }
+
+    #[tokio::test]
+    async fn large_vault_converges_over_chunked_sessions() {
+        // A has four ~2 KiB notes, B has none. With a small per-session
+        // payload budget one session cannot carry the whole delta: the sync
+        // must split it across sessions and still converge completely
+        // (P1-7: a big vault must not starve the sync).
+        let (env_a, mut vault_a) = Env::new("chunk-a");
+        let (env_b, mut vault_b) = Env::new("chunk-b");
+        let filler = "x".repeat(2000); // ~2 KiB of body per note
+        for i in 0..4 {
+            vault_a
+                .write(&format!("note-{i}.md"), &format!("# {i}\n{filler}"))
+                .unwrap();
+        }
+        // ~5 KiB budget: fits two ~2 KiB notes per session, not three
+        let budget: u64 = 5000;
+
+        // session 1: only a chunk of the four notes is sent
+        let (ra, _rb, mut vault_b) =
+            sync_once_budgeted(&mut vault_a, &mut vault_b, budget).await;
+        assert!(
+            (1..4).contains(&ra.sent),
+            "a chunked session must send SOME but not ALL four notes (sent {})",
+            ra.sent
+        );
+        assert!(
+            vault_b.live_notes().len() < 4,
+            "after one chunked session B must not yet have all notes"
+        );
+
+        // keep syncing until the delta drains (at least one note per session,
+        // so a handful of sessions suffices)
+        for _ in 0..5 {
+            let (ra, _rb, vb) =
+                sync_once_budgeted(&mut vault_a, &mut vault_b, budget).await;
+            vault_b = vb;
+            if ra.sent == 0 {
+                break; // nothing left to send: converged
+            }
+        }
+        assert_eq!(vault_a.live_notes().len(), 4);
+        assert_eq!(vault_b.live_notes().len(), 4, "all four notes must arrive");
+        for i in 0..4 {
+            let name = format!("note-{i}.md");
+            let content_a = std::fs::read_to_string(env_a.dir.join(&name)).unwrap();
+            let content_b = std::fs::read_to_string(env_b.dir.join(&name)).unwrap();
+            assert_eq!(content_a, content_b, "{name} content must match");
+        }
     }
 }

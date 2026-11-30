@@ -1166,6 +1166,28 @@ export default function App() {
     [],
   );
 
+  const doRestoreNote = useCallback(
+    async (uuid: string) => {
+      const n = notesRef.current.find((x) => x.uuid === uuid);
+      if (!n) return;
+      try {
+        const restored = await api.restorePreviousVersion(uuid);
+        if (!restored) {
+          addLog(`restore ${n.path}: no previous version to restore`);
+          return;
+        }
+        addLog(`restored previous version: ${n.path}`);
+        await refresh();
+        if (selectedRef.current === uuid) {
+          await refreshOpenNote();
+        }
+      } catch (e) {
+        setError(String(e));
+      }
+    },
+    [addLog, refresh, refreshOpenNote],
+  );
+
   const doSync = useCallback(
     async (peer: PeerInfo) => {
       setBusy(true);
@@ -1363,9 +1385,10 @@ export default function App() {
               onCreateFolder={doCreateFolder}
               onRenameFolder={doRenameFolder}
               onDeleteFolder={doDeleteFolder}
-               onMoveNote={(uuid, dir) => void doMoveNote(uuid, dir)}
-                 onDeleteNote={(uuid) => void doDeleteNoteByUuid(uuid)}
-                 onRenameNote={doRenameNote}
+                onMoveNote={(uuid, dir) => void doMoveNote(uuid, dir)}
+                  onDeleteNote={(uuid) => void doDeleteNoteByUuid(uuid)}
+                  onRenameNote={doRenameNote}
+                  onRestoreNote={(uuid) => void doRestoreNote(uuid)}
                  onMoveFolder={(path, dir) => void doMoveFolder(path, dir)}
                  deviceNames={deviceNames}
                  conflictCount={conflictCount}

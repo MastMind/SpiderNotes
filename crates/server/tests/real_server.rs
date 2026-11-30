@@ -2,7 +2,9 @@
 //! global secret, room isolation, empty-room deletion, control socket.
 
 use spidernotes_core::{DeviceIdentity, TrustStore, Vault};
-use spidernotes_p2p::agent::{sync_initiator, sync_responder};
+ use spidernotes_p2p::agent::{
+    sync_initiator, sync_responder, DEFAULT_MAX_SESSION_PAYLOAD,
+  };
 use spidernotes_p2p::server_client::{ServerClient, ServerEvent};
 use spidernotes_server::Server;
 use std::net::SocketAddr;
@@ -74,7 +76,7 @@ async fn real_server_relays_sync_between_two_clients() {
         let id_a = id_a.clone();
         async move {
             let mut v = vault_a;
-            sync_initiator(stream, &id_a, b_pub, &mut v, true).await
+            sync_initiator(stream, &id_a, b_pub, &mut v, true, DEFAULT_MAX_SESSION_PAYLOAD).await
         }
     });
 
@@ -93,7 +95,7 @@ async fn real_server_relays_sync_between_two_clients() {
         let id_b = id_b.clone();
         async move {
             let mut v = vault_b;
-            let r = sync_responder(incoming, &id_b, &mut v, &trust_b, true).await;
+            let r = sync_responder(incoming, &id_b, &mut v, &trust_b, true, DEFAULT_MAX_SESSION_PAYLOAD).await;
             (r, v)
         }
     });

@@ -113,6 +113,19 @@ impl ConflictStore {
         true
     }
 
+    /// Whether this peer version is already recorded — as a conflict or
+    /// rejected with "keep ours" — so callers can skip storing content that
+    /// would be deduped away anyway.
+    pub fn contains(&self, note_uuid: &Uuid, their_hash: &str) -> bool {
+        self.items
+            .iter()
+            .any(|x| x.note_uuid == *note_uuid && x.their_hash == their_hash)
+            || self
+                .suppressed
+                .iter()
+                .any(|x| x.note_uuid == *note_uuid && x.their_hash == their_hash)
+    }
+
     /// Remember that the user rejected this peer version ("keep ours"), so
     /// re-syncs of the same version do not recreate the conflict.
     pub fn suppress(&mut self, note_uuid: &Uuid, their_hash: &str) {
@@ -136,6 +149,12 @@ impl ConflictStore {
         }
         let _ = std::fs::remove_file(self.sidecar_path(id));
         true
+    }
+
+    /// Delete a content sidecar without touching the list (orphan cleanup:
+    /// the sidecar was written, but the conflict ended up not being kept).
+    pub fn remove_sidecar(&self, id: &str) {
+        let _ = std::fs::remove_file(self.sidecar_path(id));
     }
 
     /// Drop every conflict belonging to a note (the note was deleted).
@@ -193,12 +212,17 @@ impl ConflictStore {
             std::fs::create_dir_all(dir)
                 .with_context(|| format!("mkdir {}", dir.display()))?;
         }
-        std::fs::write(&p, content)?;
+        // atomic (P1-8): temp file with 0600, then rename over the target
+        let mut tmp = p.as_os_str().to_os_string();
+        tmp.push(format!(".tmp-{}", std::process::id()));
+        let tmp = PathBuf::from(tmp);
+        std::fs::write(&tmp, content)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600));
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
         }
+        std::fs::rename(&tmp, &p)?;
         Ok(())
     }
 
@@ -301,5 +325,24 @@ mod tests {
 
         // clearing for the note drops the record and the sidecar
         assert_eq!(s2.clear_for_note(&u), 1);
+    }
+
+    #[test]
+    fn open_tolerates_missing_and_corrupted_file() {
+        // A missing conflicts.json (first run) is just "no conflicts".
+        let t = T::new();
+        let s = ConflictStore::open(&t.0).unwrap();
+        assert!(s.list().is_empty());
+
+        // A corrupted conflicts.json must NOT crash or lose the ability to
+        // open the vault: it degrades to "no conflicts" (the peer versions
+        // stay on the peer and are re-requested on the next sync).
+        let p = t.0.join(crate::index::Index::DIR).join("conflicts.json");
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, b"{ this is not valid json !!!").unwrap();
+        let mut s2 = ConflictStore::open(&t.0).unwrap();
+        assert!(s2.list().is_empty());
+        // and the store is still usable (a new conflict can be recorded)
+        assert!(s2.add(mk("a", Uuid::new_v4(), "h1")));
     }
 }

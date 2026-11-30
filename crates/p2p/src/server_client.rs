@@ -226,7 +226,7 @@ fn filter_self(roster: &mut Vec<RosterPeer>, own_id: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agent::{sync_initiator, sync_responder};
+    use crate::agent::{sync_initiator, sync_responder, DEFAULT_MAX_SESSION_PAYLOAD};
     use crate::protocol::Msg;
     use crate::relay::{encode, verify_room_proof, RelayMsg as M};
     use crate::transport::SecureStream;
@@ -462,7 +462,7 @@ mod tests {
             let id_a = id_a.clone();
             async move {
                 let mut v = vault_a;
-                sync_initiator(stream, &id_a, b_pub, &mut v, true).await
+                sync_initiator(stream, &id_a, b_pub, &mut v, true, DEFAULT_MAX_SESSION_PAYLOAD).await
             }
         });
 
@@ -481,7 +481,7 @@ mod tests {
             let id_b = id_b.clone();
             async move {
                 let mut v = vault_b;
-                let r = sync_responder(incoming, &id_b, &mut v, &trust_b, true).await;
+                let r = sync_responder(incoming, &id_b, &mut v, &trust_b, true, DEFAULT_MAX_SESSION_PAYLOAD).await;
                 (r, v)
             }
         });
@@ -625,7 +625,7 @@ mod tests {
         let stream = handle_a.open_session(&id_b.id).expect("open session");
         let sync_task = tokio::spawn({
             let id_a = id_a.clone();
-            async move { sync_initiator(stream, &id_a, b_pub, &mut vault_a, true).await }
+            async move { sync_initiator(stream, &id_a, b_pub, &mut vault_a, true, DEFAULT_MAX_SESSION_PAYLOAD).await }
         });
 
         // B's read loop surfaces the incoming session; play the busy

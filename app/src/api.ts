@@ -34,6 +34,10 @@ export const renameNote = (uuid: string, newPath: string, newTitle?: string) =>
     newPath,
     newTitle: newTitle ?? null,
   });
+/** Restore the version the note held before its last replacement (local
+ *  snapshot). `null` when the note was never overwritten. */
+export const restorePreviousVersion = (uuid: string) =>
+  invoke<NoteSummary | null>("restore_previous_version", { uuid });
 /** Store a dropped media file in the vault's hidden .assets/ dir; returns
  *  its relative path (what goes into the ![alt](src) markdown). `b64` is
  *  the base64 of the file bytes (a JSON number array would be 5-6x larger). */
