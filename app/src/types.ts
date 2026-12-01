@@ -145,3 +145,12 @@ export interface TagCount {
   tag: string;
   count: number;
 }
+
+/** One sync event from the backend log (newest last). `kind`:
+ *  "started" | "ok" | "failed" | "busy" | "conflict". */
+export interface SyncEvent {
+  ts: number;
+  kind: string;
+  peer: string;
+  detail: string;
+}

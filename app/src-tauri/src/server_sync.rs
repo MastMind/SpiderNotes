@@ -185,6 +185,7 @@ fn spawn_server_responder(
         if let Err(e) = vault.scan_and_repair() {
             tracing::warn!("pre-sync scan: {e}");
         }
+        let before_conflicts = vault.conflicts();
         match capped_responder(
             stream,
             &st.identity,
@@ -203,11 +204,26 @@ fn spawn_server_responder(
                     report.applied,
                     report.skipped
                 );
+                st.sync_log.record(
+                    "ok",
+                    &report.peer_name,
+                    format!(
+                        "incoming via relay — sent {}, applied {}, skipped {}, assets {}",
+                        report.sent, report.applied, report.skipped, report.assets
+                    ),
+                );
+                crate::commands::record_new_conflicts_from(
+                    &vault,
+                    &st.sync_log,
+                    &report.peer_name,
+                    &before_conflicts,
+                );
                 st.put_vault(vault);
                 let _ = app.emit("notes-changed", ());
             }
             Err(e) => {
                 tracing::warn!("relay sync with {devid} failed: {e}");
+                st.sync_log.record("failed", "incoming via relay", e.to_string());
                 // P1-6: as on the other sync paths — a failed sync may have
                 // left the disk half-updated. Re-scan the kept vault so the
                 // in-memory index matches the disk before the next save/sync.

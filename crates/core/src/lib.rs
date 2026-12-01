@@ -3,6 +3,7 @@ pub mod conflict;
 pub mod crypto;
 pub mod faststart;
 pub mod frontmatter;
+pub mod fsutil;
 pub mod hlc;
 pub mod identity;
 pub mod index;

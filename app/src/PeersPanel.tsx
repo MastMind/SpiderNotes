@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
 import * as api from "./api";
-import type { AssetReport, PeerInfo, TrustedDevice } from "./types";
+import type { AssetReport, PeerInfo, SyncEvent, TrustedDevice } from "./types";
 import { formatBytes } from "./format";
 import { THEMES } from "./themes";
 import { CheckIcon, CloseIcon, PencilIcon } from "./icons";
@@ -322,6 +323,26 @@ export function PeersPanel(props: {
   useEffect(() => {
     if (logRef.current) logRef.current.scrollTop = logRef.current.scrollHeight;
   }, [props.log]);
+
+  // Sync log: structured events from the backend (the only place sync
+  // failures are visible). Refetched on every "sync-log-updated" event.
+  const [syncLog, setSyncLog] = useState<SyncEvent[]>([]);
+  useEffect(() => {
+    let cancelled = false;
+    const load = () =>
+      api
+        .getSyncLog()
+        .then((evs) => {
+          if (!cancelled) setSyncLog(evs);
+        })
+        .catch(() => {});
+    load();
+    const un = listen("sync-log-updated", () => load());
+    return () => {
+      cancelled = true;
+      void un.then((f) => f());
+    };
+  }, []);
 
   const applyServerSync = async () => {
     const next = {
@@ -896,6 +917,24 @@ export function PeersPanel(props: {
           </div>
         ))}
         {!props.log.length && <div className="muted">No events yet</div>}
+      </div>
+
+      <h2>Sync log</h2>
+      <div className="synclog">
+        {syncLog.slice(-50).map((e, i) => (
+          <div key={`${e.ts}-${i}`} className="synclog-line">
+            <span className="synclog-ts">
+              {new Date(e.ts).toLocaleTimeString()}
+            </span>{" "}
+            <span className={`synclog-kind synclog-kind-${e.kind}`}>
+              {e.kind}
+            </span>{" "}
+            <b>{e.peer}</b> — {e.detail}
+          </div>
+        ))}
+        {!syncLog.length && (
+          <div className="muted">No sync events yet</div>
+        )}
       </div>
 
       {renamingDevice && (

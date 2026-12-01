@@ -53,6 +53,10 @@ struct File {
     /// would just be re-created forever.
     #[serde(default)]
     suppressed: Vec<Suppressed>,
+    /// Notes whose "keep ours" resolution must still be PUSHED: their version
+    /// is sent with `forced = true` until the peer's summary shows our hash.
+    #[serde(default)]
+    forced: Vec<Uuid>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -67,6 +71,7 @@ pub struct ConflictStore {
     root: PathBuf,
     items: Vec<Conflict>,
     suppressed: Vec<Suppressed>,
+    forced: Vec<Uuid>,
 }
 
 impl ConflictStore {
@@ -82,6 +87,7 @@ impl ConflictStore {
             root: vault_root.to_path_buf(),
             items: f.conflicts,
             suppressed: f.suppressed,
+            forced: f.forced,
         })
     }
 
@@ -140,6 +146,35 @@ impl ConflictStore {
         }
     }
 
+    /// Whether the user already rejected this exact peer version with
+    /// "keep ours" (as opposed to it being an open conflict).
+    pub fn is_suppressed(&self, note_uuid: &Uuid, their_hash: &str) -> bool {
+        self.suppressed
+            .iter()
+            .any(|x| x.note_uuid == *note_uuid && x.their_hash == their_hash)
+    }
+
+    /// The "keep ours" resolutions still waiting to be pushed (see `File`).
+    pub fn is_forced(&self, uuid: &Uuid) -> bool {
+        self.forced.iter().any(|x| x == uuid)
+    }
+
+    /// Mark a note's current version as a "keep ours" resolution to push.
+    pub fn mark_forced(&mut self, uuid: Uuid) {
+        if !self.forced.iter().any(|x| x == &uuid) {
+            self.forced.push(uuid);
+        }
+    }
+
+    /// The peer already holds our version — stop forcing it.
+    pub fn clear_forced(&mut self, uuid: &Uuid) {
+        self.forced.retain(|x| x != uuid);
+    }
+
+    pub fn forced_list(&self) -> Vec<Uuid> {
+        self.forced.clone()
+    }
+
     /// Remove a conflict by id (also deletes its content sidecar).
     pub fn remove(&mut self, id: &str) -> bool {
         let before = self.items.len();
@@ -157,6 +192,21 @@ impl ConflictStore {
         let _ = std::fs::remove_file(self.sidecar_path(id));
     }
 
+    /// Drop the conflicts of a note whose PEER side equals the version we
+    /// just adopted (a forced "keep ours" from the peer made their version
+    /// ours — the question is moot).
+    pub fn clear_adopted(&mut self, note_uuid: &Uuid, adopted_hash: &str) {
+        let ids: Vec<String> = self
+            .items
+            .iter()
+            .filter(|c| c.note_uuid == *note_uuid && c.their_hash == adopted_hash)
+            .map(|c| c.id.clone())
+            .collect();
+        for id in ids {
+            self.remove(&id);
+        }
+    }
+
     /// Drop every conflict belonging to a note (the note was deleted).
     /// Returns the number removed.
     pub fn clear_for_note(&mut self, note_uuid: &Uuid) -> usize {
@@ -169,6 +219,7 @@ impl ConflictStore {
             });
         self.items.retain(|c| c.note_uuid != *note_uuid);
         self.suppressed.retain(|x| x.note_uuid != *note_uuid);
+        self.forced.retain(|x| x != note_uuid);
         before - self.items.len()
     }
 
@@ -185,17 +236,19 @@ impl ConflictStore {
         let f = File {
             conflicts: self.items.clone(),
             suppressed: self.suppressed.clone(),
+            forced: self.forced.clone(),
         };
         let mut raw = serde_json::to_string_pretty(&f)?;
         raw.push('\n');
         let tmp = p.with_extension("json.tmp");
-        std::fs::write(&tmp, raw)?;
-        std::fs::rename(&tmp, &p)?;
+        crate::fsutil::create_synced(&tmp, raw.as_bytes())?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600));
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
         }
+        std::fs::rename(&tmp, &p)?;
+        crate::fsutil::sync_dir(p.parent());
         Ok(())
     }
 
@@ -212,17 +265,18 @@ impl ConflictStore {
             std::fs::create_dir_all(dir)
                 .with_context(|| format!("mkdir {}", dir.display()))?;
         }
-        // atomic (P1-8): temp file with 0600, then rename over the target
+        // atomic + durable (P1-8): fsync'd temp file with 0600, then rename
         let mut tmp = p.as_os_str().to_os_string();
         tmp.push(format!(".tmp-{}", std::process::id()));
         let tmp = PathBuf::from(tmp);
-        std::fs::write(&tmp, content)?;
+        crate::fsutil::create_synced(&tmp, content.as_bytes())?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
         }
         std::fs::rename(&tmp, &p)?;
+        crate::fsutil::sync_dir(p.parent());
         Ok(())
     }
 

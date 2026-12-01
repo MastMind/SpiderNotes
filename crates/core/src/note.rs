@@ -200,6 +200,12 @@ pub struct NoteUpdate {
     /// `default`: older peers do not send it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_hash: Option<String>,
+    /// The sender resolved a conflict on this note with "keep ours" and the
+    /// version still needs to reach us: adopt VERBATIM, never three-way merge
+    /// (our divergent edit would otherwise be folded back in against their
+    /// decision). `default`: older peers do not send it.
+    #[serde(default)]
+    pub forced: bool,
 }
 
 impl NoteSummary {
@@ -213,6 +219,7 @@ impl NoteSummary {
             content,
             assets: None,
             base_hash: self.base_hash.clone(),
+            forced: false,
         }
     }
 }

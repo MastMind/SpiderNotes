@@ -1539,6 +1539,43 @@ details[open] > summary.tree-dir .dir-chev {
   word-break: break-word;
 }
 
+/* sync log (structured, from the backend; newest on top like .log) */
+.synclog {
+  flex: 1;
+  min-height: 100px;
+  max-height: 280px;
+  overflow-y: auto;
+  padding: 6px 10px;
+  font-family: ui-monospace, monospace;
+  font-size: calc(var(--ui-fs) - 3px);
+  display: flex;
+  flex-direction: column-reverse;
+}
+.synclog-line {
+  color: var(--muted);
+  line-height: 1.5;
+  word-break: break-word;
+}
+.synclog-ts {
+  opacity: 0.65;
+}
+.synclog-kind {
+  font-weight: 600;
+}
+.synclog-kind-ok {
+  color: #7cc98f;
+}
+.synclog-kind-failed {
+  color: var(--danger);
+}
+.synclog-kind-conflict {
+  color: var(--warn);
+}
+.synclog-kind-busy,
+.synclog-kind-started {
+  color: var(--accent);
+}
+
 /* ---- mobile (телефон) ---- */
 @media (max-width: 700px) {
   .topbar {

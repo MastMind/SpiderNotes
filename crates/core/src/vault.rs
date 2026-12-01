@@ -248,6 +248,10 @@ impl Vault {
     /// Returns the updated summary.
     pub fn write(&mut self, rel_path: &str, content: &str) -> Result<NoteSummary> {
         let rel = normalize_rel_path(rel_path)?;
+        // store LF only: CRLF (pasted from a Windows app, or an older vault
+        // file) would make the note look "changed" on every line to a peer
+        // with different line endings
+        let content = crate::threeway::normalize_newlines(content);
         let hlc = self.next_clock();
         let existing = self.find_by_path(&rel);
         // a hidden (dot) note cannot be CREATED, but an existing hidden file
@@ -257,7 +261,7 @@ impl Vault {
         }
         let uuid = existing.as_ref().map(|s| s.uuid).unwrap_or_else(Uuid::new_v4);
 
-        let with_id = frontmatter::ensure_id(content, &uuid.to_string());
+        let with_id = frontmatter::ensure_id(&content, &uuid.to_string());
         let abs = self.abs_path(&rel);
         if existing.is_some() {
             // P1-5: the note already exists — keep its previous version
@@ -270,17 +274,17 @@ impl Vault {
         atomic_write(&abs, with_id.as_bytes())
             .with_context(|| format!("write {}", abs.display()))?;
 
-        let (title, preview) = crate::note::title_preview(content);
+        let (title, preview) = crate::note::title_preview(&content);
         let summary = NoteSummary {
             uuid,
             path: rel.clone(),
             hlc,
-            hash: body_hash(content),
+            hash: body_hash(&content),
             deleted: false,
             title,
             preview,
-            encrypted: frontmatter::is_encrypted(content),
-            assets: self.assets_of(content),
+            encrypted: frontmatter::is_encrypted(&content),
+            assets: self.assets_of(&content),
             // a local edit does not move the merge base
             base_hash: self.base_hash_of(&uuid),
         };
@@ -373,7 +377,8 @@ impl Vault {
                     if frontmatter::is_encrypted(&raw) {
                         anyhow::bail!("cannot rename an encrypted note yet");
                     }
-                    Some(rewrite_title(&raw, t))
+                    // LF only, same as write(): a CRLF file must not stay CRLF
+                    Some(rewrite_title(&crate::threeway::normalize_newlines(&raw), t))
                 }
                 _ => None,
             };
@@ -609,6 +614,21 @@ impl Vault {
             }
         }
 
+        // A version the user already rejected with "keep ours" arrives again:
+        // dropping it IS the resolution. It must be ignored on BOTH paths —
+        // the winner path would re-ask (suppressed conflicts are not recorded)
+        // and the loser path would fold its edits back in via a clean merge.
+        if !u.deleted
+            && !u.forced
+            && self
+                .conflicts
+                .is_suppressed(&u.uuid, u.hash.as_deref().unwrap_or_default())
+        {
+            self.absorb_clock(&u.hlc);
+            self.save_index()?;
+            return Ok(false);
+        }
+
         if !beats_uuid || !beats_path {
             // Loses LWW. The peer's version is stale, but it may still
             // contain edits we do not have: when both sides diverged from
@@ -668,7 +688,7 @@ impl Vault {
                         std::fs::read_to_string(self.abs_path(&p.path)),
                         self.read_base(&p.uuid),
                     ) {
-                        if ours != base {
+                        if !textually_equal(&ours, &base) {
                             self.record_conflict(u, p, &ours, peer_name);
                             preserved = true;
                         }
@@ -693,7 +713,22 @@ impl Vault {
                 .content
                 .as_deref()
                 .ok_or_else(|| anyhow::anyhow!("update for {} has no content", u.uuid))?;
-            match self.threeway(u, peer_name, true)? {
+                // The peer resolved a conflict on this note with "keep ours":
+                // adopt their (now authoritative) version verbatim. A three-way
+                // merge would fold OUR divergent edit back in against their
+                // decision. Any conflict whose peer side is exactly this
+                // version is moot (we now hold it) and is dropped.
+                let outcome = if u.forced {
+                    let h = u
+                        .hash
+                        .clone()
+                        .unwrap_or_else(|| body_hash(content));
+                    self.conflicts.clear_adopted(&u.uuid, &h);
+                    MergeOutcome::Adopt
+                } else {
+                    self.threeway(u, peer_name, true)?
+                };
+            match outcome {
                 // The note is new for us, we still hold the shared base, or it
                 // is a clean move: adopt the peer's version verbatim with its
                 // HLC. We have nothing unique to lose.
@@ -819,7 +854,8 @@ impl Vault {
                     std::fs::read_to_string(self.abs_path(&p.path)).ok(),
                     self.read_base(&u.uuid),
                 ),
-                (Some(ours), Some(base)) if ours != base
+                // modulo line endings: a CRLF copy of the base is not a divergence
+                (Some(ours), Some(base)) if !textually_equal(&ours, &base)
             );
             if diverged {
                 if let Some(theirs) = u.content.as_deref() {
@@ -869,7 +905,16 @@ impl Vault {
         // reconcile_bases heals the stale base), otherwise the user decides.
         if let Some(peer_base) = &u.base_hash {
             if peer_base.as_str() != body_hash(&base) {
-                if theirs == ours {
+                // The peer's base is not OUR base — but it may be OUR CURRENT
+                // CONTENT: the peer branched from the version we hold now
+                // (typical after one side resolved a conflict and the other
+                // edited on top of it). Then the peer's version is verified:
+                // it is a direct descendant of ours, so adopt it as-is.
+                if peer_base.as_str() == body_hash(&ours) {
+                    return Ok(MergeOutcome::Adopt);
+                }
+                // identical TEXT (CRLF vs LF aside) needs no decision
+                if textually_equal(theirs, &ours) {
                     return Ok(MergeOutcome::Noop);
                 }
                 self.record_conflict(u, &p, theirs, peer_name);
@@ -1009,6 +1054,12 @@ impl Vault {
         self.conflicts.list().to_vec()
     }
 
+    /// Whether this note's current version is a "keep ours" resolution that
+    /// must still be pushed to peers verbatim (forced flag on the update).
+    pub fn is_forced(&self, uuid: &Uuid) -> bool {
+        self.conflicts.is_forced(uuid)
+    }
+
     /// The peer's version stored with a conflict.
     pub fn conflict_content(&self, id: &str) -> Result<String> {
         let c = self
@@ -1030,7 +1081,29 @@ impl Vault {
             .ok_or_else(|| anyhow::anyhow!("unknown conflict {id}"))?;
         self.conflicts.remove(id);
         self.conflicts.suppress(&c.note_uuid, &c.their_hash);
-        self.conflicts.save()
+        // The resolution is a NEW event: give our version a fresh HLC that
+        // beats the peer's, mark it forced so the next sync pushes it
+        // verbatim (the peer's version must not be merged back in, and a
+        // suppressed re-send of it is dropped, not re-conflicted), and
+        // advance the base to OUR content — once the peer adopts it, that
+        // is the shared version both sides merge against.
+        let path = self
+            .index
+            .notes
+            .get(&c.note_uuid)
+            .filter(|s| !s.deleted)
+            .map(|s| s.path.clone());
+        if let Some(path) = path {
+            self.absorb_clock(&c.their_hlc);
+            let hlc = self.next_clock();
+            if let Ok(content) = std::fs::read_to_string(self.abs_path(&path)) {
+                self.write_base(&c.note_uuid, &content)?;
+            }
+            self.index.notes.get_mut(&c.note_uuid).unwrap().hlc = hlc;
+            self.conflicts.mark_forced(c.note_uuid);
+        }
+        self.conflicts.save()?;
+        self.save_index()
     }
 
     /// Resolve a conflict by adopting the PEER's version: write it as a
@@ -1084,6 +1157,33 @@ impl Vault {
         self.conflicts.save()?;
         self.save_index()?;
         Ok(())
+    }
+
+    /// Drop the "keep ours" force flag of notes the peer already holds in
+    /// our exact version (its summary hash equals ours): the resolution has
+    /// propagated, and the note returns to normal merging — a forced flag
+    /// left in place would make our LATER plain edits overwrite the peer's
+    /// concurrent ones verbatim.
+    pub fn clear_forced_adopted(&mut self, peer: &[NoteSummary]) {
+        let mine = self.index.notes.clone();
+        let mut changed = false;
+        for uuid in self.conflicts.forced_list() {
+            let Some(m) = mine.get(&uuid) else {
+                continue;
+            };
+            if m.deleted {
+                self.conflicts.clear_forced(&uuid);
+                changed = true;
+                continue;
+            }
+            if peer.iter().any(|p| p.uuid == uuid && p.hash == m.hash) {
+                self.conflicts.clear_forced(&uuid);
+                changed = true;
+            }
+        }
+        if changed {
+            let _ = self.conflicts.save();
+        }
     }
 
     /// The base sidecar: the last version of the note both sides shared —
@@ -1543,19 +1643,12 @@ pub fn is_hidden_path(rel: &str) -> bool {
     rel.split('/').any(is_hidden)
 }
 
-/// Write `data` to `path` atomically: write a temp file in the same
-/// directory, then rename it over the target. A crash or power loss mid-write
-/// leaves the PREVIOUS file intact instead of a truncated one (P1-8).
+/// Write `data` to `path` atomically AND durably: temp file in the same
+/// directory, fsync, rename over the target, sync the directory. A crash or
+/// power loss leaves the PREVIOUS file intact and the new content durable
+/// (P1-8).
 fn atomic_write(path: &Path, data: &[u8]) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let mut tmp = path.as_os_str().to_os_string();
-    tmp.push(format!(".tmp-{}", std::process::id()));
-    let tmp = std::path::PathBuf::from(tmp);
-    std::fs::write(&tmp, data)?;
-    std::fs::rename(&tmp, path)?;
-    Ok(())
+    crate::fsutil::atomic_write(path, data)
 }
 
 /// Normalize a relative path: strip leading `/`, use `/` separators, forbid `..`.
@@ -1673,6 +1766,12 @@ fn has_md_file(dir: &Path) -> bool {
 fn to_rel_slash(p: &Path, root: &Path) -> Result<String> {
     let rel = p.strip_prefix(root).context("strip prefix")?;
     Ok(rel.to_string_lossy().replace('\\', "/"))
+}
+
+/// True when two texts are equal modulo line endings (CRLF on a Windows
+/// device vs LF elsewhere must never look like a divergence).
+fn textually_equal(a: &str, b: &str) -> bool {
+    crate::threeway::normalize_newlines(a) == crate::threeway::normalize_newlines(b)
 }
 
 #[cfg(test)]
@@ -1931,6 +2030,7 @@ mod tests {
             content: Some("# From peer".into()),
             assets: None,
             base_hash: None,
+            forced: false,
         };
         assert!(v.apply_update(&u, "peer").unwrap());
         let content = std::fs::read_to_string(g.0.join("from-peer.md")).unwrap();
@@ -2213,11 +2313,14 @@ mod tests {
     fn unverified_base_never_silently_lwws() {
         // Regression for the v0.5.0 LWW gap: an older version of the app did
         // not advance the SENDER's merge base, so after A's version was
-        // adopted by B, A's base (V0) lags behind B's base (A's edit V1). In
-        // that state both sides edit the same line: the common ancestor is
-        // unverified, so neither side may auto-resolve — each keeps its own
-        // version live and records the peer's version as a conflict (always
-        // ask, never silently pick a winner).
+        // adopted by B, A's base (V0) lags behind B's base (A's edit V1).
+        // In that state B edits the SAME line A edited: B's base equals A's
+        // CURRENT CONTENT, so B's version is a VERIFIED descendant (B started
+        // from exactly what A holds now — A's edit is inside the base, and
+        // B's change deliberately supersedes it): A adopts it. That is not a
+        // silent LWW — A has nothing unique to lose. (True concurrency — A
+        // also editing after the desync — still conflicts: see
+        // `unverified_base_with_local_edit_still_conflicts`.)
         let (mut a, ga) = mk_vault();
         let s = a.write("n.md", "l1\nl2\nl3").unwrap();
         let (mut b, gb) = mk_vault();
@@ -2237,22 +2340,74 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(20));
         let sb = b.write("n.md", "l1\nB2\nl3").unwrap();
 
-        // A receives B's version: B's base (V1) != A's stale base (V0) ->
-        // unverified ancestor -> conflict, ours stays live.
+        // A receives B's version: B's base (V1) IS A's current content ->
+        // verified descendant, adopted (A's content is B's base: A has no
+        // unique edit since the shared version).
+        let theirs_b = std::fs::read_to_string(gb.0.join("n.md")).unwrap();
+        assert!(a.apply_update(&sb.to_update(Some(theirs_b)), "b").unwrap());
+        assert!(
+            std::fs::read_to_string(ga.0.join("n.md"))
+                .unwrap()
+                .contains("B2"),
+            "B's verified descendant must be adopted"
+        );
+        assert!(a.conflicts().is_empty(), "nothing unique to lose: no conflict");
+
+        // B receives A's version — after the adoption above it is the SAME
+        // version B already holds (same content, same HLC): nothing to
+        // decide, no conflict, both sides converged.
+        let sa2 = a.get(&uuid).unwrap();
+        let theirs_a = std::fs::read_to_string(ga.0.join("n.md")).unwrap();
+        assert!(!b.apply_update(&sa2.to_update(Some(theirs_a)), "a").unwrap());
+        assert!(
+            std::fs::read_to_string(gb.0.join("n.md"))
+                .unwrap()
+                .contains("B2"),
+            "B's version must stay live"
+        );
+        assert!(b.conflicts().is_empty(), "identical versions need no decision");
+    }
+
+    #[test]
+    fn unverified_base_with_local_edit_still_conflicts() {
+        // The true v0.5.0 gap, and the case the refinement above must NOT
+        // relax: A's base lags AND A edited AFTER the desync. Then the
+        // peer's base is neither A's base nor A's content — the common
+        // ancestor is genuinely unverified, both sides edited the same
+        // line concurrently: always ask, never silently pick a winner.
+        let (mut a, ga) = mk_vault();
+        let _s = a.write("n.md", "l1\nl2\nl3").unwrap();
+        let (mut b, gb) = mk_vault();
+        let (uuid, _v0) = share(&mut a, &mut b, "n.md");
+
+        // A edits line 2; B adopts (B's base -> A's edit), A's base stays V0.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let sa = a.write("n.md", "l1\nA2\nl3").unwrap();
+        let a_file = std::fs::read_to_string(ga.0.join("n.md")).unwrap();
+        assert!(b.apply_update(&sa.to_update(Some(a_file)), "a").unwrap());
+
+        // TRUE concurrency: A and B now edit the SAME line, both on top of
+        // A's edit.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        a.write("n.md", "l1\nA2x\nl3").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let sb = b.write("n.md", "l1\nB2\nl3").unwrap();
+
+        // A: B's base (A2) is neither A's stale base (V0) nor A's content
+        // (A2x) -> unverified -> conflict, ours stays live.
         let theirs_b = std::fs::read_to_string(gb.0.join("n.md")).unwrap();
         assert!(!a.apply_update(&sb.to_update(Some(theirs_b)), "b").unwrap());
         assert!(
             std::fs::read_to_string(ga.0.join("n.md"))
                 .unwrap()
-                .contains("A2"),
+                .contains("A2x"),
             "A's version must stay live"
         );
         let ca = a.conflicts();
-        assert_eq!(ca.len(), 1);
-        assert_eq!(ca[0].note_uuid, uuid);
+        assert_eq!(ca.len(), 1, "concurrent same-line edits must conflict");
         assert!(a.conflict_content(&ca[0].id).unwrap().contains("B2"));
 
-        // B receives A's version: symmetric — conflict, ours stays live.
+        // B receives A's concurrent version: symmetric — conflict, ours stays live.
         let sa2 = a.get(&uuid).unwrap();
         let theirs_a = std::fs::read_to_string(ga.0.join("n.md")).unwrap();
         assert!(!b.apply_update(&sa2.to_update(Some(theirs_a)), "a").unwrap());
@@ -2263,10 +2418,9 @@ mod tests {
             "B's version must stay live"
         );
         let cb = b.conflicts();
-        assert_eq!(cb.len(), 1);
+        assert_eq!(cb.len(), 1, "both sides must be asked");
         assert_eq!(cb[0].note_uuid, uuid);
-        assert!(b.conflict_content(&cb[0].id).unwrap().contains("A2"));
-        let _ = s;
+        assert!(b.conflict_content(&cb[0].id).unwrap().contains("A2x"));
     }
 
     #[test]
@@ -2313,6 +2467,63 @@ mod tests {
     }
 
     #[test]
+    fn crlf_vault_disjoint_edits_auto_merge() {
+        // Cross-platform: the shared note was rewritten with CRLF endings on
+        // a Windows device (external edit, picked up by the scan). Both sides
+        // then edit DISJOINT lines through the app (which stores LF): the
+        // merge must combine them cleanly — line endings are not a divergence.
+        let (mut a, ga) = mk_vault();
+        a.write("n.md", "l1\nl2\nl3\nl4").unwrap();
+        let (mut b, gb) = mk_vault();
+        let (_uuid, v0) = share(&mut a, &mut b, "n.md");
+
+        // both copies gain CRLF endings externally (the text is unchanged)
+        let crlf = v0.replace('\n', "\r\n");
+        std::fs::write(ga.0.join("n.md"), &crlf).unwrap();
+        std::fs::write(gb.0.join("n.md"), &crlf).unwrap();
+        a.scan_and_repair().unwrap();
+        b.scan_and_repair().unwrap();
+
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        a.write("n.md", "L1\nl2\nl3\nl4").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let sb = b.write("n.md", "l1\nl2\nl3\nL4").unwrap();
+
+        let theirs = std::fs::read_to_string(gb.0.join("n.md")).unwrap();
+        assert!(a.apply_update(&sb.to_update(Some(theirs)), "b").unwrap());
+        let merged = std::fs::read_to_string(ga.0.join("n.md")).unwrap();
+        assert!(merged.contains("L1") && merged.contains("L4"), "{merged}");
+        assert!(!merged.contains('\r'), "the merged file must be LF");
+        assert!(a.conflicts().is_empty(), "line endings must not cause a conflict");
+        let _ = gb;
+    }
+
+    #[test]
+    fn crlf_file_adopts_remote_edit_without_conflict() {
+        // A's copy was rewritten CRLF externally (text unchanged, base still
+        // the LF version). B edits through the app. A must adopt B's edit
+        // cleanly — the CRLF copy is textually the shared base, not a
+        // divergence.
+        let (mut a, ga) = mk_vault();
+        a.write("n.md", "l1\nl2\nl3").unwrap();
+        let (mut b, _gb) = mk_vault();
+        let (_uuid, v0) = share(&mut a, &mut b, "n.md");
+
+        let crlf = v0.replace('\n', "\r\n");
+        std::fs::write(ga.0.join("n.md"), &crlf).unwrap();
+
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let sb = b.write("n.md", "l1\nB2\nl3").unwrap();
+
+        let theirs = std::fs::read_to_string(b.root().join("n.md")).unwrap();
+        assert!(a.apply_update(&sb.to_update(Some(theirs)), "b").unwrap());
+        let ours = std::fs::read_to_string(ga.0.join("n.md")).unwrap();
+        assert!(ours.contains("B2"), "B's edit must be adopted");
+        assert!(!ours.contains('\r'), "the adopted file must be LF");
+        assert!(a.conflicts().is_empty(), "no conflict for a line-ending-only difference");
+    }
+
+    #[test]
     fn resolve_keep_theirs_adopts_peer_version() {
         let (mut a, ga) = mk_vault();
         let s = a.write("n.md", "a\nb\nc").unwrap();
@@ -2336,6 +2547,146 @@ mod tests {
             .contains("B2"));
         assert!(a.conflicts().is_empty());
         assert!(a.get(&s.uuid).unwrap().hlc > sb.hlc);
+    }
+
+    #[test]
+    fn resolve_keep_ours_pushes_verbatim_and_suppresses_resend() {
+        // The mirror of keep-theirs: "keep ours" must (1) never let the
+        // peer's rejected version come back — not re-conflicted, not folded
+        // back in by a later loser-path merge — and (2) be pushed verbatim
+        // (forced), so the peer adopts OUR version instead of a merge.
+        let (mut a, ga) = mk_vault();
+        let s = a.write("n.md", "a\nb\nc").unwrap();
+        let (mut b, gb) = mk_vault();
+        share(&mut a, &mut b, "n.md");
+
+        // same-line edit on both sides -> a conflict on A
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        a.write("n.md", "a\nA1\nc").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let sb = b.write("n.md", "a\nB1\nc").unwrap();
+        let theirs = std::fs::read_to_string(gb.0.join("n.md")).unwrap();
+        assert!(!a.apply_update(&sb.to_update(Some(theirs.clone())), "b").unwrap());
+        assert_eq!(a.conflicts().len(), 1);
+
+        // "keep ours": fresh HLC that beats the peer, forced flag, and the
+        // base advanced to our content (the shared version from now on)
+        a.resolve_conflict_keep_ours(&a.conflicts()[0].id).unwrap();
+        assert!(a.conflicts().is_empty());
+        assert!(a.is_forced(&s.uuid));
+        assert!(a.get(&s.uuid).unwrap().hlc > sb.hlc, "the resolution must beat the peer");
+        assert_eq!(
+            a.get(&s.uuid).unwrap().base_hash.as_deref(),
+            Some(
+                body_hash(&std::fs::read_to_string(ga.0.join("n.md")).unwrap())
+                    .as_str()
+            ),
+            "the base must become our resolved content"
+        );
+
+        // a later DISJOINT local edit, then the peer re-sends its rejected
+        // version: dropped, not merged back, not re-asked
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        a.write("n.md", "L0\nA1\nc").unwrap();
+        assert!(!a.apply_update(&sb.to_update(Some(theirs)), "b").unwrap());
+        let ours = std::fs::read_to_string(ga.0.join("n.md")).unwrap();
+        assert!(ours.contains("A1") && ours.contains("L0"), "{ours}");
+        assert!(!ours.contains("B1"), "the rejected edit must not be merged back");
+        assert!(a.conflicts().is_empty(), "a suppressed version must not re-ask");
+
+        // our forced version is adopted VERBATIM by a diverged peer: no merge
+        let mut c = b.clone();
+        let mut forced = a
+            .notes()
+            .into_iter()
+            .find(|n| n.uuid == s.uuid)
+            .unwrap()
+            .to_update(Some(
+                std::fs::read_to_string(ga.0.join("n.md")).unwrap(),
+            ));
+        forced.forced = true;
+        assert!(c.apply_update(&forced, "a").unwrap());
+        let cfile = std::fs::read_to_string(gb.0.join("n.md")).unwrap();
+        assert!(cfile.contains("A1"), "the peer must adopt our version: {cfile}");
+        assert!(!cfile.contains("B1"), "the peer's rejected edit must not survive a merge");
+        assert!(c.conflicts().is_empty());
+
+        // once the peer holds our exact version, the flag clears
+        let peer_summary = c.get(&s.uuid).unwrap().clone();
+        a.clear_forced_adopted(&[peer_summary]);
+        assert!(!a.is_forced(&s.uuid));
+    }
+
+    #[test]
+    fn forced_adopt_then_descendant_edit_merges_cleanly() {
+        // After a forced "keep ours" adoption the peer's base is OUR content.
+        // The peer's later edit (on top of it) must merge/adopt cleanly on
+        // our side — not conflict.
+        let (mut a, ga) = mk_vault();
+        let s = a.write("n.md", "a\nb\nc\nd").unwrap();
+        let (mut b, gb) = mk_vault();
+        share(&mut a, &mut b, "n.md");
+
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        a.write("n.md", "a\nA\nc\nd").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let sb = b.write("n.md", "a\nB\nc\nd").unwrap();
+        let theirs = std::fs::read_to_string(gb.0.join("n.md")).unwrap();
+        a.apply_update(&sb.to_update(Some(theirs)), "b").unwrap();
+        a.resolve_conflict_keep_ours(&a.conflicts()[0].id).unwrap();
+
+        // B adopts the forced version ...
+        let mut forced = a
+            .notes()
+            .into_iter()
+            .find(|n| n.uuid == s.uuid)
+            .unwrap()
+            .to_update(Some(
+                std::fs::read_to_string(ga.0.join("n.md")).unwrap(),
+            ));
+        forced.forced = true;
+        assert!(b.apply_update(&forced, "a").unwrap());
+        assert!(b.conflicts().is_empty());
+        // ... then edits a DIFFERENT line on top of it
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let s2 = b.write("n.md", "a\nA\nc\nD4").unwrap();
+        let theirs2 = std::fs::read_to_string(gb.0.join("n.md")).unwrap();
+        assert!(a.apply_update(&s2.to_update(Some(theirs2)), "b").unwrap());
+        assert!(a.conflicts().is_empty(), "a descendant of our content is verified, not a conflict");
+        let ours = std::fs::read_to_string(ga.0.join("n.md")).unwrap();
+        assert!(ours.contains("A") && ours.contains("D4"), "{ours}");
+    }
+
+    #[test]
+    fn peer_base_equal_to_our_content_verifies_their_version() {
+        // A's base sidecar lags (the state an older build leaves), but A's
+        // CONTENT equals the peer's base: the peer's version is a proven
+        // descendant of ours — adopt it, do not conflict.
+        let (mut a, ga) = mk_vault();
+        let s = a.write("n.md", "a\nb\nc\nd").unwrap();
+        let (mut b, gb) = mk_vault();
+        share(&mut a, &mut b, "n.md");
+        let v0_file = std::fs::read_to_string(ga.0.join("n.md")).unwrap();
+
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let sa = a.write("n.md", "a\nA\nc\nd").unwrap();
+        let theirs_a = std::fs::read_to_string(ga.0.join("n.md")).unwrap();
+        // B adopts A's edit (B's base becomes A's edit) ...
+        assert!(b.apply_update(&sa.to_update(Some(theirs_a)), "a").unwrap());
+        // ... and A's base is rewound to the old state
+        a.set_base(&s.uuid, &v0_file).unwrap();
+
+        // B edits a DIFFERENT line on top of A's edit
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let sb = b.write("n.md", "a\nA\nc\nD4").unwrap();
+        let theirs_b = std::fs::read_to_string(gb.0.join("n.md")).unwrap();
+        assert!(a.apply_update(&sb.to_update(Some(theirs_b)), "b").unwrap());
+        assert!(
+            a.conflicts().is_empty(),
+            "their base IS our content: a verified descendant"
+        );
+        let ours = std::fs::read_to_string(ga.0.join("n.md")).unwrap();
+        assert!(ours.contains("A") && ours.contains("D4"), "{ours}");
     }
 
     #[test]

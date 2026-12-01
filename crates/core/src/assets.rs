@@ -269,7 +269,14 @@ pub fn write(root: &Path, rel: &str, data: &[u8]) -> Result<()> {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("mkdir {}", parent.display()))?;
     }
-    std::fs::write(&abs, data).with_context(|| format!("write {}", abs.display()))?;
+    // atomic + durable: a power loss mid-write must not leave a truncated
+    // media file behind (the note would reference a broken file)
+    let mut tmp = abs.as_os_str().to_os_string();
+    tmp.push(format!(".tmp-{}", std::process::id()));
+    let tmp = std::path::PathBuf::from(tmp);
+    crate::fsutil::create_synced(&tmp, data).with_context(|| format!("write {}", abs.display()))?;
+    std::fs::rename(&tmp, &abs)?;
+    crate::fsutil::sync_dir(abs.parent());
     Ok(())
 }
 

@@ -2,6 +2,7 @@ mod commands;
 mod media_server;
 mod server_sync;
 mod state;
+mod synclog;
 
 use state::AppState;
 use std::time::Duration;
@@ -60,6 +61,8 @@ pub fn run() {
                     .join("peers.json");
                 app.manage(AppState::new(identity, trust, peer_names, peers_path));
             }
+            // sync events must be pushable to the webview from any thread
+            app.state::<AppState>().sync_log.set_app(app.handle().clone());
             if let Some(path) = open_path.clone() {
                 let handle = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
@@ -128,6 +131,7 @@ pub fn run() {
             commands::mdns_refresh,
             commands::sync_with,
             commands::sync_all,
+            commands::get_sync_log,
             commands::p2p_settings,
             commands::set_bg_sync,
             commands::set_autosync_secs,

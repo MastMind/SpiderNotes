@@ -19,8 +19,25 @@ pub enum Merge {
 /// it (huge notes), so we report a conflict instead — safe, never lossy.
 const MAX_CELLS: usize = 4_000_000;
 
+/// Normalize line endings to LF: CRLF (Windows) and bare CR (classic Mac)
+/// both become `\n`. A note edited on different platforms must still diff
+/// line-by-line instead of looking "changed" on every single line.
+pub fn normalize_newlines(s: &str) -> String {
+    if !s.contains('\r') {
+        return s.to_string();
+    }
+    let s = s.replace("\r\n", "\n");
+    s.replace('\r', "\n")
+}
+
 /// Three-way merge of `ours` and `theirs` against the common `base`.
+/// Line endings are normalized to LF first, so a CRLF (Windows) copy and an
+/// LF copy of the same text merge cleanly instead of conflicting. The result
+/// is always LF.
 pub fn merge(base: &str, ours: &str, theirs: &str) -> Merge {
+    let base = normalize_newlines(base);
+    let ours = normalize_newlines(ours);
+    let theirs = normalize_newlines(theirs);
     // Fast paths: one side (or both) unchanged.
     if ours == base {
         return Merge::Ok(theirs.to_string());
@@ -28,9 +45,9 @@ pub fn merge(base: &str, ours: &str, theirs: &str) -> Merge {
     if theirs == base {
         return Merge::Ok(ours.to_string());
     }
-    let b = split(base);
-    let o = split(ours);
-    let t = split(theirs);
+    let b = split(&base);
+    let o = split(&ours);
+    let t = split(&theirs);
     let cells = b.len() as u128 * o.len() as u128 + b.len() as u128 * t.len() as u128;
     if cells > MAX_CELLS as u128 {
         return Merge::Conflict;
@@ -233,5 +250,41 @@ mod tests {
     fn empty_base_both_created_conflicts() {
         assert_eq!(merge("", "x", "y"), Merge::Conflict);
         assert_eq!(merge("", "x", "x"), Merge::Ok("x".into()));
+    }
+
+    #[test]
+    fn normalize_newlines_crlf_and_cr() {
+        assert_eq!(normalize_newlines("a\r\nb\rc\nd"), "a\nb\nc\nd");
+        assert_eq!(normalize_newlines("already\nlf"), "already\nlf");
+        // a lone \r that is part of a CRLF pair is not double-counted
+        assert_eq!(normalize_newlines("a\r\n\rb"), "a\n\nb");
+    }
+
+    #[test]
+    fn crlf_base_disjoint_edits_combine() {
+        // the shared base has Windows endings; one side edits on a CRLF
+        // machine, the other on an LF one (the app stores LF)
+        let base = "l1\r\nl2\r\nl3\r\nl4";
+        let ours = "L1\r\nl2\r\nl3\r\nl4";
+        let theirs = "l1\nl2\nl3\nL4";
+        match merge(base, ours, theirs) {
+            Merge::Ok(m) => assert_eq!(m, "L1\nl2\nl3\nL4"),
+            Merge::Conflict => panic!("line endings must not cause a conflict"),
+        }
+    }
+
+    #[test]
+    fn crlf_vs_lf_same_text_is_not_a_change() {
+        // identical text, different endings: no hunk, no conflict — the
+        // result is the LF form (the CRLF side converges to it)
+        assert_eq!(merge("a\nb", "a\nb", "a\r\nb"), Merge::Ok("a\nb".into()));
+        assert_eq!(merge("a\r\nb", "a\r\nb", "a\nb"), Merge::Ok("a\nb".into()));
+    }
+
+    #[test]
+    fn crlf_same_line_edited_differently_still_conflicts() {
+        // normalization must not hide a REAL same-line conflict
+        let base = "a\r\nb\r\nc";
+        assert_eq!(merge(base, "a\r\nB1\r\nc", "a\nB2\nc"), Merge::Conflict);
     }
 }

@@ -139,12 +139,19 @@ impl DeviceIdentity {
         };
         let mut raw = serde_json::to_string_pretty(&saved)?;
         raw.push('\n');
-        std::fs::write(&path, raw)?;
+        // atomic + durable: a lost/truncated identity file would change the
+        // device id and break every existing pairing
+        let mut tmp = path.as_os_str().to_os_string();
+        tmp.push(format!(".tmp-{}", std::process::id()));
+        let tmp = std::path::PathBuf::from(tmp);
+        crate::fsutil::create_synced(&tmp, raw.as_bytes())?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
         }
+        std::fs::rename(&tmp, &path)?;
+        crate::fsutil::sync_dir(path.parent());
         Ok(())
     }
 

@@ -69,6 +69,9 @@ pub struct AppState {
   /// Unix seconds of the last successful sync (0 = never), for the UI's
   /// "last synced at" line.
   pub last_sync: Arc<AtomicU64>,
+  /// Recent sync events (in-memory ring + .spidernotes/sync.log file): the
+  /// only place sync failures are visible to the user.
+  pub sync_log: Arc<crate::synclog::SyncLog>,
   /// Stop handle for the running P2P loops (accept / discovery / ticker).
   pub p2p_stop: Arc<Mutex<Option<tokio::sync::watch::Sender<bool>>>>,
   /// On-demand mDNS daemon refresh (counter). The discovery loop recreates
@@ -144,6 +147,7 @@ impl AppState {
             push_pending: Arc::new(AtomicBool::new(false)),
             change_seq: Arc::new(AtomicU64::new(0)),
             last_sync: Arc::new(AtomicU64::new(0)),
+            sync_log: Arc::new(crate::synclog::SyncLog::new()),
             p2p_stop: Arc::new(Mutex::new(None)),
             mdns_refresh_tx,
             server_cfg: Arc::new(Mutex::new(None)),

@@ -250,6 +250,9 @@ where
     // heal stale merge bases before anything else: byte-identical content on
     // both sides is the newest shared version by definition
     vault.reconcile_bases(&their_summaries);
+    // a "keep ours" resolution is propagated once the peer holds our exact
+    // version — from then on the note merges normally again
+    vault.clear_forced_adopted(&their_summaries);
     // re-read after the heal: the summaries we stream below must carry the
     // corrected base hashes
     let my_summaries = vault.notes();
@@ -298,6 +301,8 @@ where
             }
         }
         let mut update = s.to_update(content);
+        // a "keep ours" resolution travels until the peer adopts it
+        update.forced = vault.is_forced(&s.uuid);
         if !assets.is_empty() {
             update.assets = Some(assets);
         }
@@ -374,6 +379,9 @@ where
     // heal stale merge bases before computing (and sending) anything: the
     // summaries we stream must carry the corrected base hashes
     vault.reconcile_bases(&their_summaries);
+    // a "keep ours" resolution is propagated once the peer holds our exact
+    // version — from then on the note merges normally again
+    vault.clear_forced_adopted(&their_summaries);
     let my_summaries = vault.notes();
     ss.send_frame(
         &Msg::Summaries {
@@ -420,6 +428,8 @@ where
             }
         }
         let mut update = s.to_update(content);
+        // a "keep ours" resolution travels until the peer adopts it
+        update.forced = vault.is_forced(&s.uuid);
         if !assets.is_empty() {
             update.assets = Some(assets);
         }
@@ -874,6 +884,65 @@ mod tests {
             let c = std::fs::read_to_string(env.dir.join("shared.md")).unwrap();
             assert!(c.contains("L1") && c.contains("L4") && c.contains("A2"), "{c}");
         }
+        let _ = env_b;
+    }
+
+    #[tokio::test]
+    async fn keep_ours_propagates_verbatim_to_peer() {
+        // A and B edit the same line -> conflict on both sides. A resolves
+        // "keep ours": the next sync pushes A's version to B VERBATIM (B's
+        // own edit is dropped by the decision, not merged back in) and B
+        // ends with no conflict. A later DISJOINT edit must auto-merge
+        // normally (the forced flag clears once the peer holds our version).
+        let (env_a, mut vault_a) = Env::new("force-a");
+        let shared = vault_a.write("shared.md", "l1\nl2\nl3").unwrap();
+        let (env_b, mut vault_b) = Env::new("force-b");
+        let (_ra, _rb, mut vault_b) = sync_once(&mut vault_a, &mut vault_b).await;
+
+        // both sides edit the SAME line -> a conflict on each side
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        vault_a.write("shared.md", "l1\nA2\nl3").unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        vault_b.write("shared.md", "l1\nB2\nl3").unwrap();
+        let (_ra2, _rb2, mut vault_b) = sync_once(&mut vault_a, &mut vault_b).await;
+        for v in [&vault_a, &vault_b] {
+            assert_eq!(v.conflicts().len(), 1, "precondition: one conflict per side");
+        }
+
+        // A resolves with "keep ours"
+        let cid = vault_a.conflicts()[0].id.clone();
+        vault_a.resolve_conflict_keep_ours(&cid).unwrap();
+        assert!(vault_a.is_forced(&shared.uuid), "the resolution must be marked forced");
+
+        // the next sync pushes A's version to B verbatim
+        let (_ra3, _rb3, mut vault_b) = sync_once(&mut vault_a, &mut vault_b).await;
+        let content_b = std::fs::read_to_string(env_b.dir.join("shared.md")).unwrap();
+        assert!(content_b.contains("A2"), "B must adopt A's version: {content_b}");
+        assert!(!content_b.contains("B2"), "B's rejected edit must not be merged back in");
+        assert!(
+            vault_b.conflicts().is_empty(),
+            "B must not be asked again about the resolved conflict"
+        );
+
+        // the force flag clears once B's summary holds A's exact version ...
+        let (_ra4, _rb4, mut vault_b) = sync_once(&mut vault_a, &mut vault_b).await;
+        assert!(
+            !vault_a.is_forced(&shared.uuid),
+            "after B adopts the version the note must merge normally again"
+        );
+
+        // ... and a disjoint edit auto-merges on both sides, no conflict
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        vault_a.write("shared.md", "L1\nA2\nl3").unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        vault_b.write("shared.md", "l1\nA2\nl3\nL4").unwrap();
+        let (_ra5, _rb5, vault_b) = sync_once(&mut vault_a, &mut vault_b).await;
+        for env in [&env_a, &env_b] {
+            let c = std::fs::read_to_string(env.dir.join("shared.md")).unwrap();
+            assert!(c.contains("L1") && c.contains("L4") && c.contains("A2"), "disjoint edits must merge: {c}");
+        }
+        assert!(vault_a.conflicts().is_empty(), "no conflict on A");
+        assert!(vault_b.conflicts().is_empty(), "no conflict on B");
         let _ = env_b;
     }
 

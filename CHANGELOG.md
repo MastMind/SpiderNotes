@@ -3,6 +3,75 @@
 All notable changes to SpiderNotes are documented here. The format is grouped
 by release; within a release, items are grouped by theme.
 
+## [0.5.2] — Sync diagnostics, "keep ours" propagation, durable writes
+
+### Sync is now observable
+
+The app's tracing goes nowhere user-visible, so a failed sync was invisible
+until the notes stopped appearing. Now every sync event (started / ok /
+failed / busy / conflict) is recorded with the peer name and a detail line:
+
+- **In-app "Sync log" panel** (settings, below the app log) with per-event
+  coloring — failures and conflicts are impossible to miss.
+- **`<vault>/.spidernotes/sync.log`** — JSON-lines file (capped at 512 KB)
+  inside the vault, the artifact to attach to a bug report.
+- New conflicts are surfaced as their own log events ("version from X kept
+  in the conflict list"), on the initiator, the responder and the relay.
+
+### "Keep ours" now propagates
+
+Resolving a conflict with "keep ours" used to be local-only: the peer kept
+holding its (newer) version, and on the next sync its edit was either merged
+back in (disjoint edits — silently undoing the decision) or re-asked
+(overlapping edits — the same question forever; only the overlapping case
+was suppressed).
+
+- **The resolution becomes a new event:** our version gets a fresh HLC that
+  beats the peer's, is marked *forced*, and the merge base advances to our
+  content (the shared version from that point on).
+- **The peer adopts the forced version verbatim** — no three-way merge, so
+  their edit is dropped by the decision instead of being folded back in —
+  and any conflict of theirs whose peer side is exactly that version is
+  closed (the question is moot).
+- **A suppressed version is never applied again** — not re-conflicted, not
+  merged back in via the loser path after a later local edit.
+- **The flag clears automatically** once the peer's summary shows our exact
+  hash; the note then returns to normal merging (a leftover flag would make
+  our later plain edits overwrite the peer's verbatim).
+
+### Fewer false conflicts in multi-device meshes
+
+- **A peer's base equal to our current content verifies their version:**
+  after one side resolves a conflict and the other edits on top of it, the
+  descendant is adopted/merged cleanly instead of conflicting against our
+  (older) base sidecar.
+
+### Cross-platform line endings
+
+CRLF (Windows) and LF copies of the same note no longer look "changed on
+every line": the three-way merge normalizes line endings, local writes are
+stored LF, and a line-ending-only difference is never a divergence or a
+conflict. (A CRLF note converges to LF on the next save or sync.)
+
+### Durable writes (power loss)
+
+Temp-file + rename left a gap: without fsync the data could still be in the
+page cache when the rename became visible. Note files, the index, the
+conflict list and sidecars, media assets, the trust list, device identity
+and peer names are now fsync'd before the rename (plus a directory fsync on
+Unix), so a power loss leaves the previous file intact and the new one
+durable.
+
+### Deferred (deliberately)
+
+- **Tombstone GC** — without a roster of "all devices" an automatic purge
+  risks resurrecting a note deleted while a device was offline longer than
+  the grace period. Tombstones are a few bytes each; revisit once there is
+  a way to verify propagation to all peers.
+- **Per-peer merge bases** — the remaining cost of the per-note base is an
+  occasional extra conflict dialog in 3+ device meshes (never data loss:
+  unverified bases always ask). A protocol-level change; tracked for 0.6.0.
+
 ## [0.5.1] — Same-fragment edits always ask
 
 Fixes a gap in the v0.5.0 conflict logic: when the two devices' merge bases

@@ -52,8 +52,9 @@ impl Index {
         }
         let raw = serde_json::to_string_pretty(self)?;
         let tmp = dir_tmp_name(&p);
-        std::fs::write(&tmp, raw)?;
-        std::fs::rename(&tmp, p)?;
+        crate::fsutil::create_synced(&tmp, raw.as_bytes())?;
+        std::fs::rename(&tmp, &p)?;
+        crate::fsutil::sync_dir(p.parent());
         Ok(())
     }
 }

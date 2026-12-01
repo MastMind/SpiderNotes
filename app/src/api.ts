@@ -12,6 +12,7 @@ import type {
   P2pSettings,
   P2pSyncReport,
   ServerSyncStatus,
+  SyncEvent,
   TagCount,
   TrustedDevice,
 } from "./types";
@@ -84,6 +85,8 @@ export const renamePeer = (device_id: string, name: string) =>
   invoke<void>("rename_peer", { deviceId: device_id, name });
 export const syncWith = (peer: PeerInfo) => invoke<P2pSyncReport>("sync_with", { peer });
 export const syncAll = () => invoke<P2pSyncReport[]>("sync_all");
+/** Recent sync events (oldest first), for the "Sync log" panel section. */
+export const getSyncLog = () => invoke<SyncEvent[]>("get_sync_log");
 export const p2pSettings = () => invoke<P2pSettings>("p2p_settings");
 export const setBgSync = (enabled: boolean) => invoke<void>("set_bg_sync", { enabled });
 export const setAutosyncSecs = (secs: number) =>

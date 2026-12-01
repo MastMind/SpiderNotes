@@ -163,6 +163,16 @@ async fn sync_vault_with_peers(
             if let Err(e) = v.scan_and_repair() {
                 tracing::warn!("pre-sync scan: {e}");
             }
+            let before_conflicts = v.conflicts();
+            st.sync_log.record(
+                "started",
+                &p.name,
+                if p.via_server {
+                    "via relay server".to_string()
+                } else {
+                    format!("{}:{}", p.address, p.port)
+                },
+            );
             // Relay peers: no direct route, the sync protocol runs over a
             // relay session stream (same frames, end-to-end encrypted).
             let res = if p.via_server {
@@ -196,6 +206,15 @@ async fn sync_vault_with_peers(
             match res {
                 Ok(r) => {
                     st.put_vault(v);
+                    st.sync_log.record(
+                        "ok",
+                        &p.name,
+                        format!(
+                            "sent {}, applied {}, skipped {}, assets {}",
+                            r.sent, r.applied, r.skipped, r.assets
+                        ),
+                    );
+                    record_new_conflicts(st, &p.name, &before_conflicts);
                     out.push(r);
                     break;
                 }
@@ -211,6 +230,7 @@ async fn sync_vault_with_peers(
                         "sync: {} (via server) busy, attempt {attempt}/3",
                         p.name
                     );
+                    st.sync_log.record("busy", &p.name, format!("attempt {attempt}/3, retrying"));
                     tokio::time::sleep(Duration::from_millis(
                         1000 * attempt + rand::random::<u16>() as u64 % 1000,
                     ))
@@ -218,6 +238,7 @@ async fn sync_vault_with_peers(
                 }
                 Err(e) => {
                     tracing::warn!("sync: {} failed: {e}", p.name);
+                    st.sync_log.record("failed", &p.name, e.to_string());
                     // P1-6: a failed sync may have left the disk half-updated
                     // (the clone writes note files / sidecars as it goes, then
                     // is discarded on failure). Re-scan the KEPT vault so the
@@ -247,6 +268,43 @@ async fn sync_vault_with_peers(
         let _ = app.emit("notes-changed", ());
     }
     out
+}
+
+/// Record the conflicts a sync just created (new entries versus the
+/// pre-sync snapshot). The user must be told — a conflict is the app saying
+/// "I was unsure, here are both versions".
+fn record_new_conflicts(st: &AppState, peer: &str, before: &[spidernotes_core::Conflict]) {
+    if let Some(v) = st.take_vault() {
+        record_new_conflicts_from(&v, &st.sync_log, peer, before);
+    }
+}
+
+pub fn record_new_conflicts_from(
+    vault: &Vault,
+    log: &crate::synclog::SyncLog,
+    peer: &str,
+    before: &[spidernotes_core::Conflict],
+) {
+    for c in vault
+        .conflicts()
+        .into_iter()
+        .filter(|c| !before.iter().any(|b| b.id == c.id))
+    {
+        log.record(
+            "conflict",
+            peer,
+            format!(
+                "note '{}' — version from '{}' kept in the conflict list",
+                c.note_path, c.peer_name
+            ),
+        );
+    }
+}
+
+/// Recent sync events (oldest first) for the UI's "Sync log" section.
+#[tauri::command]
+pub fn get_sync_log(app: AppHandle) -> Vec<crate::synclog::SyncEvent> {
+    (*app.state::<AppState>()).clone().sync_log.events()
 }
 
 /// Fire-and-forget background sync (auto-sync timer / peer-joined trigger).
@@ -381,6 +439,7 @@ fn start_p2p(
     let trust_r = st.trust.clone();
     let download_media_r = st.download_media.clone();
     let last_r = st.last_sync.clone();
+    let log_r = st.sync_log.clone();
     tauri::async_runtime::spawn(async move {
         while let Some(stream) = conn_rx.recv().await {
             // try_lock, never await: if our own initiator holds the gate, the
@@ -400,6 +459,7 @@ fn start_p2p(
             if let Err(e) = vault.scan_and_repair() {
                 tracing::warn!("pre-sync scan: {e}");
             }
+            let before_conflicts = vault.conflicts();
             match capped_responder(
                 stream,
                 &identity,
@@ -418,6 +478,15 @@ fn start_p2p(
                         report.applied,
                         report.skipped
                     );
+                    log_r.record(
+                        "ok",
+                        &report.peer_name,
+                        format!(
+                            "incoming — sent {}, applied {}, skipped {}, assets {}",
+                            report.sent, report.applied, report.skipped, report.assets
+                        ),
+                    );
+                    record_new_conflicts_from(&vault, &log_r, &report.peer_name, &before_conflicts);
                     *vaults_r.lock().unwrap() = Some(vault);
                     // an incoming sync is a sync too: refresh the footer's
                     // "last synced" moment
@@ -426,6 +495,7 @@ fn start_p2p(
                 }
                 Err(e) => {
                     tracing::warn!("P2P sync failed: {e}");
+                    log_r.record("failed", "incoming", e.to_string());
                     // P1-6: as on the initiator side — a failed sync may have
                     // left the disk half-updated. Re-scan the kept vault so
                     // the in-memory index matches the disk before the next
@@ -573,6 +643,10 @@ pub async fn do_open_vault(
     if let Err(e) = vault.scan_and_repair() {
         tracing::warn!("vault scan: {e}");
     }
+    // the sync log lives inside the vault, where the user can find it
+    // (.spidernotes/sync.log, JSON lines)
+    st.sync_log
+        .set_file(Some(vault.root().join(".spidernotes/sync.log")));
     let notes = vault.visible_notes();
     let folders = vault.list_folders();
     let root = vault.root().to_string_lossy().to_string();
@@ -1432,6 +1506,16 @@ pub async fn sync_with(app: AppHandle, peer: PeerInfo) -> Result<P2pSyncReport, 
         attempt += 1;
         let _gate = st.sync_gate.lock().await;
         let mut v = vault_or_err(&st)?;
+        let before_conflicts = v.conflicts();
+        st.sync_log.record(
+            "started",
+            &peer.name,
+            if peer.via_server {
+                "manual, via relay server".to_string()
+            } else {
+                format!("manual, {}:{}", peer.address, peer.port)
+            },
+        );
         let res = if peer.via_server {
             let handle = st.server_handle.lock().unwrap().clone();
             let stream = handle
@@ -1452,6 +1536,15 @@ pub async fn sync_with(app: AppHandle, peer: PeerInfo) -> Result<P2pSyncReport, 
         match res {
             Ok(r) => {
                 st.put_vault(v);
+                st.sync_log.record(
+                    "ok",
+                    &peer.name,
+                    format!(
+                        "manual — sent {}, applied {}, skipped {}, assets {}",
+                        r.sent, r.applied, r.skipped, r.assets
+                    ),
+                );
+                record_new_conflicts(&st, &peer.name, &before_conflicts);
                 st.last_sync.store(now_secs(), Ordering::SeqCst);
                 let _ = app.emit("notes-changed", ());
                 return Ok(r);
@@ -1467,6 +1560,7 @@ pub async fn sync_with(app: AppHandle, peer: PeerInfo) -> Result<P2pSyncReport, 
                     peer.name,
                     attempt
                 );
+                st.sync_log.record("busy", &peer.name, format!("manual, attempt {attempt}/3, retrying"));
                 tokio::time::sleep(
                     Duration::from_secs(attempt as u64)
                         + Duration::from_millis(rand::random::<u16>() as u64 % 1000),
@@ -1474,6 +1568,7 @@ pub async fn sync_with(app: AppHandle, peer: PeerInfo) -> Result<P2pSyncReport, 
                 .await;
             }
             Err(e) => {
+                st.sync_log.record("failed", &peer.name, e.to_string());
                 // P1-6: a failed sync may have left the disk half-updated.
                 // Re-scan the kept vault so the in-memory index matches the
                 // disk before surfacing the error to the UI.
