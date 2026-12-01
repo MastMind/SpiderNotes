@@ -901,11 +901,39 @@ details[open] > summary.tree-dir .dir-chev {
     color: var(--accent);
     border-color: var(--accent);
   }
+  .attach-btn:disabled {
+    opacity: 0.4;
+    cursor: not-allowed;
+  }
 
 .editor {
     flex: 1;
     min-width: 0;
     min-height: 0;
+  }
+
+  /* v0.5.3: a pending sync conflict locks the note for editing. The content
+     stays visible (read-only) until the conflict is resolved. */
+  .editor-locked .editor .cm-content {
+    cursor: not-allowed;
+    -webkit-user-select: text;
+    user-select: text;
+  }
+
+  /* the "Resolve…" strip shown above a locked note's editor */
+  .note-locked-banner {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 12px;
+    font-size: 0.82em;
+    color: var(--warn, #b45309);
+    background: color-mix(in srgb, var(--warn, #b45309) 12%, var(--bg));
+    border-bottom: 1px solid color-mix(in srgb, var(--warn, #b45309) 30%, var(--border));
+    flex: 0 0 auto;
+  }
+  .note-locked-banner .icon-btn {
+    margin-left: auto;
   }
 
   /* note text: family + size from the design settings (--note-font /

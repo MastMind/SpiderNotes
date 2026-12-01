@@ -3,6 +3,72 @@
 All notable changes to SpiderNotes are documented here. The format is grouped
 by release; within a release, items are grouped by theme.
 
+## [0.5.3] — CRDT mesh sync: order-independent convergence
+
+### How sync now works
+
+Each note carries, alongside its Markdown (still the user-facing format,
+unchanged), a CRDT history (yrs — pure-Rust Yjs) in
+`<vault>/.spidernotes/crdt/<uuid>.crdt`. The CRDT is the *convergence* layer;
+a *guard* (a verified common base, chosen from the note's bootstrap seed or
+the last content both devices actually held) still decides whether a change
+is accepted or turned into a conflict. Markdown is never parsed for meaning —
+the CRDT and the line-based three-way merge operate on the text.
+
+- **Convergence is order-independent.** The same set of edits, synced in any
+  order (A↔B, B↔C, A↔C — star or path, two or five devices), always produces
+  the byte-identical result on every device. New mesh tests cover the
+  triangle, two different sync orders, and offline catch-up.
+- **Offline catch-up is complete.** A device that edits many times while
+  offline sends its whole history, not just its latest version; one sync
+  replays every edit on the other side.
+- **Identity is created once per note** (bootstrap from the current file, or
+  adoption of a peer's history). Two *independent* bootstraps of the same
+  file are treated as disjoint histories and never raw-merged (identical text
+  with different item identities would corrupt); equal content converges on a
+  single canonical history, different content merges against the seeds only
+  when they verifiably match, otherwise it asks.
+
+### Fewer false conflicts
+
+- **Verified bases instead of a stale base sidecar.** The merge base is the
+  note's bootstrap seed or the last content both sides held — both
+  verifiable from the CRDT state vectors — so a desynced/old-binary base no
+  longer turns a clean disjoint merge into a conflict.
+- **Bundled changes no longer read as an overlap.** The line-based three-way
+  merge now compares overlapping line-for-line changes per line: two devices
+  that both rewrote the same line identically (plus disjoint edits around it)
+  merge cleanly instead of conflicting because the diff bundled the changes
+  differently on each side.
+
+### Conflicts lock the note
+
+- **Editing is blocked while a note has a pending conflict.** The editor
+  becomes read-only (a "Sync conflict — editing is locked" strip with a
+  *Resolve…* button appears above it) until the conflict is resolved — an
+  edit made mid-conflict would either be clobbered or re-conflict.
+- **The resolve dialog opens automatically** when a conflict first appears
+  (after a sync); conflicts already present at launch are not re-shown.
+- Resolving reloads the kept version into the open editor and unlocks it.
+
+### Compatibility
+
+- **Backward-compatible with 0.5.2 peers.** The CRDT state is a new optional
+  field, capability-gated in the handshake; a 0.5.2 peer (no CRDT) still
+  syncs through the previous base/three-way path. Newer↔older meshes never
+  lose data; the older side simply does not send CRDT state.
+- A per-device 32-bit CRDT client id is stored in the index
+  (`Index.crdt_client`) and reused across restarts, so a device's history
+  keeps its identity.
+
+### Deferred (deliberately)
+
+- **Tombstone GC** and **per-peer merge bases** carry over from 0.5.2.
+- **Live in-editor remote merge** (re-flowing the open document as a remote
+  edit lands, rather than on the next sync tick) — the existing
+  notes-changed → reload path already merges correctly, this would only make
+  it smoother; tracked for 0.6.0.
+
 ## [0.5.2] — Sync diagnostics, "keep ours" propagation, durable writes
 
 ### Sync is now observable

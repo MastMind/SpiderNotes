@@ -18,6 +18,11 @@ pub enum Msg {
         /// simply has no field, so a new peer never sends blobs to it.
         #[serde(default)]
         assets: bool,
+        /// Capability (0.5.3): this peer speaks the CRDT state-vector
+        /// frame and applies `NoteUpdate.crdt`. `default`: a 0.5.2 peer
+        /// has no field — the session falls back to the whole-file path.
+        #[serde(default)]
+        crdt: bool,
     },
     HelloAck {
         device: String,
@@ -26,9 +31,19 @@ pub enum Msg {
         /// Same capability, advertised back to the initiator.
         #[serde(default)]
         assets: bool,
+        #[serde(default)]
+        crdt: bool,
     },
     Summaries {
         summaries: Vec<NoteSummary>,
+    },
+    /// 0.5.3: per-note CRDT state vectors, exchanged (both directions)
+    /// right after the summaries when BOTH peers advertise the capability.
+    /// Drives the incremental delta (send only what the peer lacks) and the
+    /// disjoint-history detection; the full states travel in the Note
+    /// frames themselves.
+    CrdtState {
+        notes: Vec<spidernotes_core::crdt::NoteState>,
     },
     Note {
         update: NoteUpdate,
@@ -59,6 +74,7 @@ pub fn my_delta(
     theirs: &[NoteSummary],
     forced: &[Uuid],
     asset_delta: bool,
+    crdt_delta: &[Uuid],
 ) -> Vec<NoteSummary> {
     mine.iter()
         .filter(|m| {
@@ -68,10 +84,42 @@ pub fn my_delta(
                     m.hlc > t.hlc
                         || forced.iter().any(|f| *f == m.uuid)
                         || (asset_delta && !m.deleted && m.assets != t.assets)
+                        // 0.5.3: our CRDT state and the peer's diverged
+                        // (we hold updates the peer lacks, the histories
+                        // are disjoint, or the peer has no state yet) — the
+                        // note must travel even when the LWW hashes agree
+                        // (e.g. a canonical-adoption exchange).
+                        || !m.deleted && crdt_delta.contains(&m.uuid)
                 }
             }
         })
         .cloned()
+        .collect()
+}
+
+/// 0.5.3: which of MY notes must travel because the CRDT states diverge —
+/// I hold updates the peer lacks, the peer holds updates I lack (then the
+/// PEER sends; symmetric rule), the histories are disjoint (no shared
+/// client — the canonical-adoption exchange needs both directions), or the
+/// peer has the note but no CRDT state at all (it bootstraps on receipt).
+pub fn crdt_delta(
+    my_states: &[(Uuid, Vec<(u64, u32)>)],
+    their_states: &[(Uuid, Vec<(u64, u32)>)],
+) -> Vec<Uuid> {
+    my_states
+        .iter()
+        .filter_map(|(uuid, my_sv)| match their_states.iter().find(|(u, _)| u == uuid) {
+            None => Some(*uuid), // the peer has the note without state
+            Some((_, their_sv)) => {
+                let shared = my_sv
+                    .iter()
+                    .any(|(c, _)| their_sv.iter().any(|(tc, _)| *c == *tc));
+                let i_have_more = my_sv
+                    .iter()
+                    .any(|(c, k)| *k > their_sv.iter().find(|(tc, _)| *c == *tc).map(|(_, tk)| *tk).unwrap_or(0));
+                (!shared || i_have_more).then_some(*uuid)
+            }
+        })
         .collect()
 }
 
@@ -103,6 +151,7 @@ mod tests {
             name: "n".into(),
             hlc: Hlc::from_parts(1, 0, "d".into()),
             assets: true,
+            crdt: true,
         };
         let back = Msg::decode(&m.encode()).unwrap();
         assert!(matches!(back, Msg::Hello { .. }));
@@ -157,7 +206,7 @@ mod tests {
             assets: Vec::new(),
             base_hash: None,
         }];
-        let d = my_delta(&mine, &theirs, &[], false);
+        let d = my_delta(&mine, &theirs, &[], false, &[]);
         let uuids: Vec<Uuid> = d.iter().map(|s| s.uuid).collect();
         assert_eq!(uuids, vec![u1, u2]);
     }
@@ -167,7 +216,7 @@ mod tests {
         let s1 = sum(100, "peer", false);
         let mine = vec![s1.clone()];
         let theirs = vec![s1];
-        assert!(my_delta(&mine, &theirs, &[], false).is_empty());
+        assert!(my_delta(&mine, &theirs, &[], false, &[]).is_empty());
     }
 
     #[test]
@@ -204,8 +253,8 @@ mod tests {
             base_hash: None,
         }];
         // without the asset-delta flag (peer cannot receive media) no re-send
-        assert!(my_delta(&mine, &theirs, &[], false).is_empty());
-        let d = my_delta(&mine, &theirs, &[], true);
+        assert!(my_delta(&mine, &theirs, &[], false, &[]).is_empty());
+        let d = my_delta(&mine, &theirs, &[], true, &[]);
         assert_eq!(d.iter().map(|s| s.uuid).collect::<Vec<_>>(), vec![u]);
     }
 
@@ -238,8 +287,8 @@ mod tests {
             assets: Vec::new(),
             base_hash: None,
         }];
-        assert!(my_delta(&mine, &theirs, &[], false).is_empty());
-        let d = my_delta(&mine, &theirs, &[u], false);
+        assert!(my_delta(&mine, &theirs, &[], false, &[]).is_empty());
+        let d = my_delta(&mine, &theirs, &[u], false, &[]);
         assert_eq!(d.iter().map(|s| s.uuid).collect::<Vec<_>>(), vec![u]);
     }
 }

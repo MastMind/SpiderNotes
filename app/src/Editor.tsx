@@ -168,6 +168,7 @@ export function Editor({
   live,
   theme,
   lineNumbers,
+  readOnly,
   onOpenNote,
   onOpenTag,
   onMediaError,
@@ -180,6 +181,9 @@ export function Editor({
   theme: string;
   /** Show the line-number gutter (design setting, default on). */
   lineNumbers: boolean;
+  /** Block all editing (the note has a pending sync conflict that must be
+   *  resolved first). Navigation (wikilink/tag clicks) stays available. */
+  readOnly?: boolean;
   onOpenNote?: (target: string) => void;
   onOpenTag?: (tag: string) => void;
   /** Reports a dropped file that could not be imported into the vault. */
@@ -189,6 +193,8 @@ export function Editor({
   const viewRef = useRef<EditorView | null>(null);
   const themeComp = useRef(new Compartment());
   const lineNumComp = useRef(new Compartment());
+  const readOnlyComp = useRef(new Compartment());
+  const readOnlyInitial = useRef(!!readOnly);
   const onDocRef = useRef(onDoc);
   onDocRef.current = onDoc;
   const notesRef = useRef(notes);
@@ -205,6 +211,7 @@ export function Editor({
   const fileRef = useRef<HTMLInputElement>(null);
   const onFilesPicked = (e: ChangeEvent<HTMLInputElement>) => {
     const input = e.target;
+    if (readOnly) return; // the note is locked (pending conflict)
     const picked = Array.from(input.files ?? []);
     const files = picked.filter(isMediaFile);
     input.value = "";
@@ -233,6 +240,13 @@ export function Editor({
         // Line numbers behind a compartment: the gutter is a design
         // setting and can be toggled without recreating the view.
         lineNumComp.current.of(lineNumbers ? lineNumbersExt() : []),
+        // Read-only behind a compartment: a pending sync conflict locks the
+        // note until it is resolved (toggled without recreating the view).
+        readOnlyComp.current.of(
+          readOnlyInitial.current
+            ? [EditorState.readOnly.of(true), EditorView.editable.of(false)]
+            : [],
+        ),
         // Wrap long lines to the editor's width: the editor always stays
         // full-width (no horizontal scroll at any window size).
         EditorView.lineWrapping,
@@ -410,11 +424,29 @@ export function Editor({
     });
   }, [lineNumbers]);
 
+  // Lock / unlock editing (a pending sync conflict on the open note).
+  useEffect(() => {
+    const v = viewRef.current;
+    if (!v) return;
+    v.dispatch({
+      effects: readOnlyComp.current.reconfigure(
+        readOnly
+          ? [EditorState.readOnly.of(true), EditorView.editable.of(false)]
+          : [],
+      ),
+    });
+  }, [readOnly]);
+
   return (
-    <div className="editor-wrap">
+    <div className={`editor-wrap${readOnly ? " editor-locked" : ""}`}>
       <button
         className="attach-btn"
-        title="Insert media (image, gif, audio, video, pdf)"
+        title={
+          readOnly
+            ? "Note locked: resolve the sync conflict first"
+            : "Insert media (image, gif, audio, video, pdf)"
+        }
+        disabled={readOnly}
         onClick={() => fileRef.current?.click()}
       >
         <PaperclipIcon />

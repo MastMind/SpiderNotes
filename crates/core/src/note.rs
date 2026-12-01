@@ -206,6 +206,13 @@ pub struct NoteUpdate {
     /// decision). `default`: older peers do not send it.
     #[serde(default)]
     pub forced: bool,
+    /// The sender's full CRDT state for this note (0.5.3, base64 by JSON
+    /// encoding of the binary frame — see protocol): the receiver applies it
+    /// as the content substrate (idempotent union / adoption) and keeps the
+    /// markdown `content` as the conflict-guard input. `default`: older
+    /// peers do not send it (the legacy whole-file path is used).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crdt: Option<Vec<u8>>,
 }
 
 impl NoteSummary {
@@ -220,6 +227,7 @@ impl NoteSummary {
             assets: None,
             base_hash: self.base_hash.clone(),
             forced: false,
+            crdt: None,
         }
     }
 }

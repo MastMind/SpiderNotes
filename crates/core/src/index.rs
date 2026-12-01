@@ -20,6 +20,11 @@ pub struct Index {
     /// Last local clock value, so same-millisecond events stay ordered.
     #[serde(default)]
     pub device_clock: Option<crate::hlc::Hlc>,
+    /// This device's stable CRDT client id (yrs): local edits of ALL notes
+    /// on this device use this identity, across restarts, so the mesh sees
+    /// one writer per device. Random 53-bit value, assigned once.
+    #[serde(default)]
+    pub crdt_client: Option<u64>,
 }
 
 impl Index {
@@ -38,6 +43,7 @@ impl Index {
                 device: None,
                 notes: Default::default(),
                 device_clock: None,
+                crdt_client: None,
             });
         }
         let raw = std::fs::read_to_string(&p)?;
@@ -99,6 +105,7 @@ mod tests {
             }),
             notes: Default::default(),
             device_clock: None,
+            crdt_client: None,
         };
         let u = Uuid::new_v4();
         idx.notes.insert(

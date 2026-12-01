@@ -175,7 +175,7 @@ impl ConflictStore {
         self.forced.clone()
     }
 
-    /// Remove a conflict by id (also deletes its content sidecar).
+    /// Remove a conflict by id (also deletes its content + CRDT sidecars).
     pub fn remove(&mut self, id: &str) -> bool {
         let before = self.items.len();
         self.items.retain(|c| c.id != id);
@@ -183,6 +183,7 @@ impl ConflictStore {
             return false;
         }
         let _ = std::fs::remove_file(self.sidecar_path(id));
+        let _ = std::fs::remove_file(self.crdt_sidecar_path(id));
         true
     }
 
@@ -256,6 +257,39 @@ impl ConflictStore {
     pub fn read_their(&self, c: &Conflict) -> anyhow::Result<String> {
         std::fs::read_to_string(self.sidecar_path(&c.id))
             .with_context(|| format!("read conflict sidecar {}", c.id))
+    }
+
+    /// The peer's CRDT state stored with the conflict (0.5.3): "keep
+    /// theirs" restores their full history, not just their text.
+    pub fn write_crdt_sidecar(&self, id: &str, state: &[u8]) -> anyhow::Result<()> {
+        let p = self.crdt_sidecar_path(id);
+        if let Some(dir) = p.parent() {
+            std::fs::create_dir_all(dir)
+                .with_context(|| format!("mkdir {}", dir.display()))?;
+        }
+        let mut tmp = p.as_os_str().to_os_string();
+        tmp.push(format!(".tmp-{}", std::process::id()));
+        let tmp = PathBuf::from(tmp);
+        crate::fsutil::create_synced(&tmp, state)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+        }
+        std::fs::rename(&tmp, &p)?;
+        crate::fsutil::sync_dir(p.parent());
+        Ok(())
+    }
+
+    pub fn read_crdt_sidecar(&self, id: &str) -> Option<Vec<u8>> {
+        std::fs::read(self.crdt_sidecar_path(id)).ok().filter(|b| !b.is_empty())
+    }
+
+    fn crdt_sidecar_path(&self, id: &str) -> PathBuf {
+        self.root
+            .join(crate::index::Index::DIR)
+            .join("conflicts")
+            .join(format!("{id}.crdt"))
     }
 
     /// Store the peer's version (0600: it is the user's note content).

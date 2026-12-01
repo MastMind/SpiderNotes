@@ -263,6 +263,10 @@ impl Vault {
 
         let with_id = frontmatter::ensure_id(&content, &uuid.to_string());
         let abs = self.abs_path(&rel);
+        // 0.5.3: the file content BEFORE this write (the CRDT diff base)
+        let prev_file = existing
+            .as_ref()
+            .and_then(|s| std::fs::read_to_string(self.abs_path(&s.path)).ok());
         if existing.is_some() {
             // P1-5: the note already exists — keep its previous version
             self.save_snapshot(&uuid, &abs, &with_id);
@@ -273,6 +277,18 @@ impl Vault {
         }
         atomic_write(&abs, with_id.as_bytes())
             .with_context(|| format!("write {}", abs.display()))?;
+        // 0.5.3: apply the edit to the note's CRDT document (the file is
+        // the user-facing projection; the doc carries the causal history).
+        // A CRDT problem degrades to the legacy path — it must never block
+        // a save.
+        if let Some(mut doc) =
+            self.load_or_bootstrap_crdt(&uuid, prev_file.as_deref().unwrap_or(&with_id))
+        {
+            let from = doc.content();
+            if from != with_id && doc.apply_edit(&from, &with_id).is_ok() {
+                self.save_crdt(&uuid, &doc);
+            }
+        }
 
         let (title, preview) = crate::note::title_preview(&content);
         let summary = NoteSummary {
@@ -326,8 +342,10 @@ impl Vault {
             base_hash: None,
         };
         self.index.notes.insert(*uuid, summary.clone());
-        // a deleted note has no shared base and no pending conflicts
+        // a deleted note has no shared base, no CRDT state and no pending
+        // conflicts
         self.remove_base(uuid);
+        self.remove_crdt(uuid);
         self.conflicts.clear_for_note(uuid);
         self.conflicts.save()?;
         // deleting a note kills the whole path, not just this uuid
@@ -567,6 +585,18 @@ impl Vault {
     /// Returns `Ok(true)` if the update — or its merged result — became the
     /// path winner.
      pub fn apply_update(&mut self, u: &NoteUpdate, peer_name: &str) -> Result<bool> {
+        self.apply_update_peer(u, peer_name, None)
+    }
+
+    /// `apply_update` with the peer's CRDT state (from the session's
+    /// state-vector frame): enables the 0.5.3 content path. `None` keeps
+    /// the pre-0.5.3 behavior for notes without CRDT context.
+    pub fn apply_update_peer(
+        &mut self,
+        u: &NoteUpdate,
+        peer_name: &str,
+        peer: Option<&crate::crdt::NoteState>,
+    ) -> Result<bool> {
         // title/preview/encrypted/assets are filled in below when the content
         // arrives
         let mut incoming = NoteSummary {
@@ -635,7 +665,11 @@ impl Vault {
             // the shared base, combine them (the merged version gets a fresh
             // HLC that beats both). A conflicting merge keeps ours live and
             // records the peer's version (threeway does that).
-            let merged = match self.threeway(u, peer_name, false)? {
+            let outcome = match self.crdt_reconcile(u, peer_name, false, peer)? {
+                Some(o) => o,
+                None => self.threeway(u, peer_name, false)?,
+            };
+            let merged = match outcome {
                 MergeOutcome::Merged(m) => Some(m),
                 _ => None,
             };
@@ -701,9 +735,10 @@ impl Vault {
             }
             // emptied folders are kept (same as on the sender)
             self.index.notes.insert(u.uuid, incoming);
-            // a deleted note has no shared base and no pending conflicts
-            // (except one we just preserved above)
+            // a deleted note has no shared base, no CRDT state and no
+            // pending conflicts (except one we just preserved above)
             self.remove_base(&u.uuid);
+            self.remove_crdt(&u.uuid);
             if !preserved {
                 self.conflicts.clear_for_note(&u.uuid);
             }
@@ -724,9 +759,27 @@ impl Vault {
                         .clone()
                         .unwrap_or_else(|| body_hash(content));
                     self.conflicts.clear_adopted(&u.uuid, &h);
+                    // the resolution is authoritative: their (resolved) full
+                    // CRDT state replaces ours — the losing branch is dropped
+                    // (and stale re-sends of it are suppressed by content
+                    // hash, so the resolution cannot resurrect)
+                    if let Some(state) = u.crdt.as_ref().filter(|s| !s.is_empty()) {
+                        if let Some(doc) = self.adopt_crdt_state(&u.uuid, state) {
+                            self.write_seed(&u.uuid, content, &doc.state_vector_pairs());
+                        }
+                    }
                     MergeOutcome::Adopt
                 } else {
-                    self.threeway(u, peer_name, true)?
+                    match self.crdt_reconcile(u, peer_name, true, peer)? {
+                        Some(MergeOutcome::Adopt) => {
+                            if let Some(state) = u.crdt.as_ref().filter(|s| !s.is_empty()) {
+                                self.adopt_crdt_state(&u.uuid, state);
+                            }
+                            MergeOutcome::Adopt
+                        }
+                        Some(o) => o,
+                        None => self.threeway(u, peer_name, true)?,
+                    }
                 };
             match outcome {
                 // The note is new for us, we still hold the shared base, or it
@@ -1151,6 +1204,18 @@ impl Vault {
                 base_hash: Some(body_hash(&content)),
             },
         );
+        // 0.5.3: restore the peer's FULL CRDT history (if it was quarantined
+        // with the conflict), not just their text: future merges and the
+        // mesh's canonical history need the causal context. Without a
+        // quarantined state, re-seed from their content.
+        if let Some(state) = self.conflicts.read_crdt_sidecar(id) {
+            if let Some(doc) = self.adopt_crdt_state(&c.note_uuid, &state) {
+                self.write_seed(&c.note_uuid, &content, &doc.state_vector_pairs());
+            }
+        } else if let Some(doc) = self.load_or_bootstrap_crdt(&c.note_uuid, &content) {
+            let sv = doc.state_vector_pairs();
+            self.write_seed(&c.note_uuid, &content, &sv);
+        }
         self.reconcile_path(&path)?;
         self.write_base(&c.note_uuid, &with_id)?;
         self.conflicts.remove(id);
@@ -1183,6 +1248,510 @@ impl Vault {
         }
         if changed {
             let _ = self.conflicts.save();
+        }
+    }
+
+    // ─────────────────────────── CRDT (0.5.3) ───────────────────────────
+    //
+    // Content substrate: one yrs document per note (.spidernotes/crdt/).
+    // The markdown file stays the user-facing projection; the doc carries
+    // the causal history, which makes convergence, dedup and catch-up
+    // properties of the data. The three-way merge remains the user-visible
+    // conflict DECISION layer (crdt_reconcile below).
+
+    /// This device's stable CRDT client id (assigned once, persisted in the
+    /// index): one writer identity per device across all notes and restarts.
+    /// 32-bit bound: yrs 0.21's update decoder reads client ids as u32, so a
+    /// wider id would be silently truncated on the wire (corrupting history
+    /// identity). 2^32 random ids make a collision between devices ~10^-10.
+    fn crdt_client(&mut self) -> u64 {
+        if self.index.crdt_client.map_or(true, |c| c > 0xFFFF_FFFF) {
+            let v = (Uuid::new_v4().as_u128() & 0xFFFF_FFFF) as u64;
+            self.index.crdt_client = Some(v.max(1));
+        }
+        self.index.crdt_client.unwrap()
+    }
+
+    fn crdt_path(&self, uuid: &Uuid) -> PathBuf {
+        crate::crdt::Manifest::dir(&self.root).join(format!("{uuid}.crdt"))
+    }
+
+    fn crdt_seed_path(&self, uuid: &Uuid) -> PathBuf {
+        crate::crdt::Manifest::dir(&self.root).join(format!("{uuid}.seed"))
+    }
+
+    fn crdt_shared_path(&self, uuid: &Uuid, peer_id: &str) -> PathBuf {
+        crate::crdt::Manifest::dir(&self.root)
+            .join("shared")
+            .join(format!("{uuid}-{peer_id}"))
+    }
+
+    /// The seed content — the text this note's history was bootstrapped
+    /// from (or canonically adopted). A verified merge base for any history
+    /// that extends this seed.
+    fn read_seed(&self, uuid: &Uuid) -> Option<String> {
+        std::fs::read_to_string(self.crdt_seed_path(uuid)).ok()
+    }
+
+    /// Record a new seed (bootstrap or adoption): content + the state
+    /// vector it corresponds to.
+    fn write_seed(&mut self, uuid: &Uuid, content: &str, sv: &[(u64, u32)]) {
+        let p = self.crdt_seed_path(uuid);
+        if let Some(dir) = p.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = crate::fsutil::create_synced(&p, content.as_bytes());
+        let mut m = crate::crdt::Manifest::load(&self.root);
+        if let Some(e) = m.notes.get_mut(uuid) {
+            e.seed_sv = sv.to_vec();
+            e.seed_hash = crate::note::sha256_hex(content.as_bytes());
+        }
+        let _ = m.save(&self.root);
+    }
+
+    /// Load the note's CRDT doc, bootstrapping it from `file_content` when
+    /// no state exists yet (migration: existing notes get their history
+    /// from their current file — safe, repeatable, non-destructive). A
+    /// CRDT failure degrades to the pre-0.5.3 sync path; it must never
+    /// block editing or lose markdown.
+    fn load_or_bootstrap_crdt(
+        &mut self,
+        uuid: &Uuid,
+        file_content: &str,
+    ) -> Option<crate::crdt::NoteDoc> {
+        let path = self.crdt_path(uuid);
+        let client = self.crdt_client();
+        let mut doc = if path.exists() {
+            match crate::crdt::NoteDoc::load(&path, client) {
+                Ok(d) => d,
+                Err(e) => {
+                    tracing::warn!(
+                        "CRDT state for {uuid} unreadable ({e}) — re-bootstrapping from the file"
+                    );
+                    let _ = std::fs::remove_file(&path);
+                    crate::crdt::NoteDoc::bootstrap(&path, client, file_content).ok()?
+                }
+            }
+        } else {
+            crate::crdt::NoteDoc::bootstrap(&path, client, file_content).ok()?
+        };
+        // The file is the user's truth. When the doc has drifted from it (a
+        // legacy merge or an external edit wrote the file without the CRDT
+        // layer), realign the doc's text while keeping its history.
+        if !textually_equal(&doc.content(), file_content)
+            && doc.set_content(file_content).is_err()
+        {
+            return None;
+        }
+        // the seed (and the manifest entry) is recorded exactly once: when
+        // the history is created. Without the manifest entry the note would
+        // be invisible to the state-vector frame — the peer would never
+        // learn the state exists.
+        let m = crate::crdt::Manifest::load(&self.root);
+        if !m.notes.contains_key(uuid) {
+            let sv = doc.state_vector_pairs();
+            let file_hash = std::fs::read(&path)
+                .ok()
+                .map(|b| crate::note::sha256_hex(&b))
+                .unwrap_or_default();
+            let sp = self.crdt_seed_path(uuid);
+            if let Some(dir) = sp.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            let _ = crate::fsutil::create_synced(&sp, file_content.as_bytes());
+            let mut m2 = crate::crdt::Manifest::load(&self.root);
+            m2.notes.insert(
+                *uuid,
+                crate::crdt::Entry {
+                    sv: sv.clone(),
+                    file_hash,
+                    seed_sv: sv.clone(),
+                    seed_hash: crate::note::sha256_hex(file_content.as_bytes()),
+                    shared: Default::default(),
+                },
+            );
+            let _ = m2.save(&self.root);
+        }
+        Some(doc)
+    }
+
+    /// Persist a doc's state and refresh the manifest cache (SV + hash).
+    fn save_crdt(&mut self, uuid: &Uuid, doc: &crate::crdt::NoteDoc) {
+        if let Err(e) = doc.save() {
+            tracing::warn!("cannot persist CRDT state for {uuid}: {e}");
+            return;
+        }
+        let mut m = crate::crdt::Manifest::load(&self.root);
+        let file_hash = std::fs::read(self.crdt_path(uuid))
+            .ok()
+            .map(|b| crate::note::sha256_hex(&b))
+            .unwrap_or_default();
+        m.upsert(*uuid, doc.state_vector_pairs(), file_hash);
+        let _ = m.save(&self.root);
+    }
+
+    /// Rebuild this note's doc from a peer's full state (adoption: their
+    /// history becomes ours). Returns the doc on success.
+    fn adopt_crdt_state(&mut self, uuid: &Uuid, state: &[u8]) -> Option<crate::crdt::NoteDoc> {
+        let client = self.crdt_client();
+        let doc = crate::crdt::NoteDoc::adopt_state(&self.crdt_path(uuid), client, state)
+            .inspect_err(|e| tracing::warn!("CRDT adopt for {uuid} failed: {e}"))
+            .ok()?;
+        self.save_crdt(uuid, &doc);
+        Some(doc)
+    }
+
+    /// Drop a note's CRDT state (the note was deleted).
+    fn remove_crdt(&mut self, uuid: &Uuid) {
+        let _ = std::fs::remove_file(self.crdt_path(uuid));
+        let _ = std::fs::remove_file(self.crdt_seed_path(uuid));
+        let mut m = crate::crdt::Manifest::load(&self.root);
+        m.notes.remove(uuid);
+        let _ = m.save(&self.root);
+    }
+
+    /// Record the last content we and `peer_id` both held for this note —
+    /// a TRUE convergence point (recorded only after both sides held
+    /// exactly this content), usable as a verified merge base later.
+    fn record_shared(&mut self, uuid: &Uuid, peer_id: &str, content: &str) {
+        let p = self.crdt_shared_path(uuid, peer_id);
+        if let Some(dir) = p.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = crate::fsutil::create_synced(&p, content.as_bytes());
+        let mut m = crate::crdt::Manifest::load(&self.root);
+        if let Some(e) = m.notes.get_mut(uuid) {
+            e.shared
+                .insert(peer_id.to_string(), crate::note::sha256_hex(content.as_bytes()));
+        }
+        let _ = m.save(&self.root);
+    }
+
+    /// The last content shared with `peer_id` (verified against the
+    /// manifest hash), if recorded.
+    fn read_shared(&self, uuid: &Uuid, peer_id: &str) -> Option<String> {
+        let m = crate::crdt::Manifest::load(&self.root);
+        let hash = m.notes.get(uuid)?.shared.get(peer_id)?.clone();
+        let c = std::fs::read_to_string(self.crdt_shared_path(uuid, peer_id)).ok()?;
+        (crate::note::sha256_hex(c.as_bytes()) == hash).then_some(c)
+    }
+
+    /// (uuid, sv) for every live note that has CRDT state — the input of
+    /// the sender-side delta computation.
+    pub fn crdt_states(&self) -> Vec<(crate::Uuid, Vec<(u64, u32)>)> {
+        let m = crate::crdt::Manifest::load(&self.root);
+        m.notes
+            .iter()
+            .filter(|(uuid, _)| {
+                self.index
+                    .notes
+                    .get(uuid)
+                    .is_some_and(|s| !s.deleted)
+            })
+            .map(|(uuid, e)| (*uuid, e.sv.clone()))
+            .collect()
+    }
+
+    /// The note's full CRDT state (the persisted state-as-update bytes),
+    /// or None when the note has no state yet.
+    pub fn crdt_full_state(&self, uuid: &Uuid) -> Option<Vec<u8>> {
+        let b = std::fs::read(self.crdt_path(uuid)).ok()?;
+        (!b.is_empty()).then_some(b)
+    }
+
+    /// The state-vector frame for this device: every live note's (sv,
+    /// seed hash), built from the manifest cache — no doc parsing.
+    pub fn crdt_state_frame(&self) -> Vec<crate::crdt::NoteState> {
+        let m = crate::crdt::Manifest::load(&self.root);
+        m.notes
+            .iter()
+            .filter(|(uuid, _)| {
+                self.index
+                    .notes
+                    .get(uuid)
+                    .is_some_and(|s| !s.deleted)
+            })
+            .map(|(uuid, e)| crate::crdt::NoteState {
+                uuid: *uuid,
+                sv: e.sv.clone(),
+                seed_hash: (!e.seed_hash.is_empty()).then(|| e.seed_hash.clone()),
+            })
+            .collect()
+    }
+
+    /// The verified merge base for a CRDT update from `u`, if one exists:
+    /// (1) our seed, when the peer's history provably extends it (their SV
+    /// contains our seed client); (2) the last content we both held; (3)
+    /// our seed, when the peer advertises the same seed hash (independent
+    /// bootstraps of the same file — migration). None → the legacy path
+    /// (its base sidecar + verification + ask) decides.
+    fn crdt_base_for(&self, u: &NoteUpdate, their_sv: &[(u64, u32)], their_seed_hash: Option<&str>) -> Option<String> {
+        let m = crate::crdt::Manifest::load(&self.root);
+        let e = m.notes.get(&u.uuid)?;
+        // (1) our seed, when the peer's history provably extends it: at
+        // least one client of the seed's state vector appears in the peer's
+        // vector at an equal or later clock (their history contains the
+        // seed's items).
+        if e.seed_sv
+            .iter()
+            .any(|(sc, sk)| their_sv.iter().any(|(c, k)| c == sc && k >= sk))
+        {
+            return self.read_seed(&u.uuid);
+        }
+        if let Some(shared) = self.read_shared(&u.uuid, &u.hlc.device) {
+            return Some(shared);
+        }
+        if let Some(their_seed) = their_seed_hash {
+            if !e.seed_hash.is_empty() && their_seed == e.seed_hash {
+                return self.read_seed(&u.uuid);
+            }
+        }
+        None
+    }
+
+    /// 0.5.3 content decision for an incoming CRDT update (winner and
+    /// loser branches alike), replacing the blind LWW+base merge:
+    ///
+    /// - shared histories: three-way against a VERIFIED base (seed or
+    ///   last-shared content) — disjoint edits merge (the CRDT union is
+    ///   applied to our doc), overlapping edits become conflicts;
+    /// - disjoint histories (independent bootstraps): equal content →
+    ///   canonical adoption (the lexicographically smaller full state
+    ///   wins on BOTH sides — one canonical history); different content →
+    ///   three-way against the seeds, or a conflict when the base cannot
+    ///   be verified (never a silent auto-pick);
+    /// - unknown/tombstoned local note: adopt the peer's full state.
+    ///
+    /// Returns `None` when there is no CRDT state to use (older peer,
+    /// delete, or no verifiable base) — the caller then runs the legacy
+    /// three-way path.
+    fn crdt_reconcile(
+        &mut self,
+        u: &NoteUpdate,
+        peer_name: &str,
+        winning: bool,
+        peer: Option<&crate::crdt::NoteState>,
+    ) -> Result<Option<MergeOutcome>> {
+        let Some(state) = u.crdt.as_ref().filter(|s| !s.is_empty()) else {
+            return Ok(None);
+        };
+        let Some(theirs) = u.content.as_deref().filter(|_| !u.deleted) else {
+            return Ok(None);
+        };
+
+        // Unknown note or local tombstone:
+        let Some(p) = self
+            .index
+            .notes
+            .get(&u.uuid)
+            .cloned()
+            .filter(|s| !s.deleted)
+        else {
+            let tombstone = self.index.notes.get(&u.uuid).is_some_and(|s| s.deleted);
+            if tombstone && !winning {
+                // Our delete is newer: the version is stale, keep the
+                // tombstone (the legacy path keeps it too).
+                return Ok(None);
+            }
+            // Unknown note (new for us) or a stale tombstone: adopting the
+            // peer's full state is exactly right. Record the adopted content
+            // as our seed: our history now provably extends the peer's, so
+            // the seed is a verified base for every later three-way.
+            if let Some(doc) = self.adopt_crdt_state(&u.uuid, state) {
+                self.write_seed(&u.uuid, theirs, &doc.state_vector_pairs());
+                self.record_shared(&u.uuid, &u.hlc.device, theirs);
+            }
+            return Ok(Some(MergeOutcome::Adopt));
+        };
+
+        let Ok(file_content) = std::fs::read_to_string(self.abs_path(&p.path)) else {
+            // The file is gone (deleted out-of-band): the legacy path
+            // decides (it adopts the peer's version).
+            return Ok(None);
+        };
+        let mut doc = match self.load_or_bootstrap_crdt(&u.uuid, &file_content) {
+            Some(d) => d,
+            None => return Ok(None), // degrade to the legacy path
+        };
+        let my_content = doc.content();
+        let client = self.crdt_client();
+        let Ok(their_doc) = crate::crdt::NoteDoc::from_state(client, state) else {
+            tracing::warn!("cannot decode the peer's CRDT state for {} ({peer_name})", u.uuid);
+            return Ok(None);
+        };
+        let their_sv = their_doc.state_vector_pairs();
+        let their_seed_hash = peer.and_then(|p| p.seed_hash.as_deref());
+
+        // Remote move: the note's path changed. A move is never three-way
+        // merged — if we diverged locally (our file differs from the last
+        // shared version), preserve both; otherwise adopt the move verbatim
+        // (the peer's state becomes ours, the file follows the path).
+        if p.path != u.path {
+            let diverged = matches!(
+                (
+                    std::fs::read_to_string(self.abs_path(&p.path)).ok(),
+                    self.read_base(&u.uuid),
+                ),
+                // modulo line endings: a CRLF copy of the base is not a divergence
+                (Some(ours), Some(base)) if !textually_equal(&ours, &base)
+            );
+            if diverged {
+                self.record_conflict_crdt(u, &p, theirs, state, peer_name);
+                return Ok(Some(MergeOutcome::Conflict));
+            }
+            if winning {
+                if doc.shares_history(&their_sv) {
+                    if doc.apply_remote(state).is_ok() {
+                        self.save_crdt(&u.uuid, &doc);
+                    }
+                } else if let Some(d) = self.adopt_crdt_state(&u.uuid, state) {
+                    self.write_seed(&u.uuid, theirs, &d.state_vector_pairs());
+                }
+                self.record_shared(&u.uuid, &u.hlc.device, theirs);
+                return Ok(Some(MergeOutcome::Adopt));
+            }
+            // Stale move (we hold an equal-or-newer version): keep ours.
+            return Ok(Some(MergeOutcome::Noop));
+        }
+
+        if !doc.shares_history(&their_sv) {
+            // Disjoint histories: never merge blindly (identical text with
+            // different item identities would corrupt on a raw CRDT merge).
+            if textually_equal(&my_content, theirs) {
+                // Equal content: canonical adoption. The lexicographically
+                // smaller full state wins on BOTH sides (deterministic),
+                // leaving one canonical history for the note.
+                if state < &doc.full_state() {
+                    if let Some(d) = self.adopt_crdt_state(&u.uuid, state) {
+                        self.write_seed(&u.uuid, theirs, &d.state_vector_pairs());
+                    }
+                }
+                // Content is identical: the legacy path handles the summary
+                // (Noop, or a clean move) exactly as before 0.5.3.
+                return Ok(None);
+            }
+            // Different content: three-way against the seeds, and only when
+            // the seeds verifiably match — otherwise a conflict (the v0.5.1
+            // rule: an unverified ancestor never auto-resolves).
+            let seed_ok = match (self.read_seed(&u.uuid), their_seed_hash) {
+                (Some(seed), Some(peer_seed)) => {
+                    crate::note::sha256_hex(seed.as_bytes()) == peer_seed
+                }
+                _ => false,
+            };
+            if !seed_ok {
+                self.record_conflict_crdt(u, &p, theirs, state, peer_name);
+                return Ok(Some(MergeOutcome::Conflict));
+            }
+            let seed = self.read_seed(&u.uuid).unwrap();
+            return match crate::threeway::merge(&seed, &my_content, theirs) {
+                crate::threeway::Merge::Ok(m) => {
+                    // Content converges now; the histories converge on the
+                    // next exchange (canonical adoption of the equal result).
+                    if doc.set_content(&m).is_ok() {
+                        self.save_crdt(&u.uuid, &doc);
+                    }
+                    self.write_base(&u.uuid, &seed)?;
+                    self.record_shared(&u.uuid, &u.hlc.device, &m);
+                    Ok(Some(MergeOutcome::Merged(m)))
+                }
+                crate::threeway::Merge::Conflict => {
+                    self.record_conflict_crdt(u, &p, theirs, state, peer_name);
+                    Ok(Some(MergeOutcome::Conflict))
+                }
+            };
+        }
+
+        // Shared histories: the CRDT guarantees convergence; the guard only
+        // decides whether to let it through or ask the user.
+        let Some(base) = self.crdt_base_for(u, &their_sv, their_seed_hash) else {
+            // No verifiable base: the legacy path (its base sidecar +
+            // verification + ask) decides.
+            return Ok(None);
+        };
+        if textually_equal(&my_content, &base) {
+            // We did not change since this shared version: the peer's
+            // version is a direct descendant of it.
+            if winning {
+                // Take it verbatim (the Adopt branch writes the file and
+                // advances the base to the peer's content) — the same
+                // outcome the legacy path reaches for ours == base.
+                if doc.apply_remote(state).is_ok() {
+                    self.save_crdt(&u.uuid, &doc);
+                }
+                self.record_shared(&u.uuid, &u.hlc.device, theirs);
+                return Ok(Some(MergeOutcome::Adopt));
+            }
+            // We hold an equal-or-newer version (the peer is stale): keep ours.
+            return Ok(Some(MergeOutcome::Noop));
+        }
+        if crate::note::body_hash(&my_content) == crate::note::body_hash(theirs)
+            || textually_equal(&my_content, theirs)
+        {
+            // Identical content: nothing to decide (their state is a subset
+            // of ours or vice versa — has_updates_for on the SENDER side
+            // already avoids sending pure subsets in the normal case). Both
+            // sides hold exactly this content: a verified shared base.
+            self.adopt_crdt_state(&u.uuid, state);
+            self.record_shared(&u.uuid, &u.hlc.device, theirs);
+            return Ok(Some(MergeOutcome::Noop));
+        }
+        if crate::frontmatter::is_encrypted(&my_content)
+            || crate::frontmatter::is_encrypted(theirs)
+        {
+            // ciphertext never three-way-merges (same rule as the legacy)
+            self.record_conflict_crdt(u, &p, theirs, state, peer_name);
+            return Ok(Some(MergeOutcome::Conflict));
+        }
+        match crate::threeway::merge(&base, &my_content, theirs) {
+            crate::threeway::Merge::Ok(m) => {
+                // Apply the peer's state onto OURS: the union of both
+                // histories (idempotent — shared items are skipped). For
+                // disjoint edits the CRDT result equals the three-way
+                // result; enforce it as a safety net.
+                if doc.apply_remote(state).is_ok() {
+                    let dc = doc.content();
+                    if dc != m {
+                        let _ = doc.set_content(&m);
+                    }
+                    self.save_crdt(&u.uuid, &doc);
+                }
+                // The merge was derived against THIS base: make the legacy
+                // write_merged carry its hash for the peer's verification.
+                self.write_base(&u.uuid, &base)?;
+                self.record_shared(&u.uuid, &u.hlc.device, &m);
+                Ok(Some(MergeOutcome::Merged(m)))
+            }
+            crate::threeway::Merge::Conflict => {
+                self.record_conflict_crdt(u, &p, theirs, state, peer_name);
+                Ok(Some(MergeOutcome::Conflict))
+            }
+        }
+    }
+
+    /// record_conflict + the peer's CRDT state as a sidecar, so
+    /// "keep theirs" can restore their full history, not just their text.
+    fn record_conflict_crdt(
+        &mut self,
+        u: &NoteUpdate,
+        p: &NoteSummary,
+        their_content: &str,
+        their_state: &[u8],
+        peer_name: &str,
+    ) {
+        self.record_conflict(u, p, their_content, peer_name);
+        let their_hash = crate::note::body_hash(their_content);
+        if let Some(c) = self
+            .conflicts
+            .list()
+            .iter()
+            .find(|c| c.note_uuid == p.uuid && c.their_hash == their_hash)
+        {
+        if !their_state.is_empty() {
+            if let Err(e) = self.conflicts.write_crdt_sidecar(&c.id, their_state) {
+                tracing::warn!("cannot store the peer's CRDT state for a conflict: {e}");
+            }
+        }
         }
     }
 
@@ -1444,6 +2013,14 @@ impl Vault {
                     base_hash: self.base_hash_of(&uuid),
                 };
                 self.index.notes.insert(uuid, summary);
+                // 0.5.3: bootstrap the note's CRDT state from the file
+                // (migration is lazy per note and non-destructive)
+                if let Some(mut doc) = self.load_or_bootstrap_crdt(&uuid, &with_id) {
+                    let from = doc.content();
+                    if from != with_id && doc.apply_edit(&from, &with_id).is_ok() {
+                        self.save_crdt(&uuid, &doc);
+                    }
+                }
                 tracing::info!("indexed new note {}", rel);
                 changed = true;
                 continue;
@@ -1506,6 +2083,17 @@ impl Vault {
                         base_hash: existing.base_hash,
                     };
                     self.index.notes.insert(existing.uuid, summary);
+                    // 0.5.3 (spec 10): import the external edit as a CRDT
+                    // change, not as an unconditional replacement — the doc
+                    // stays the history source of truth and the file and the
+                    // doc cannot silently diverge.
+                    if let Some(mut doc) = self.load_or_bootstrap_crdt(&existing.uuid, &content)
+                    {
+                        let from = doc.content();
+                        if from != content && doc.apply_edit(&from, &content).is_ok() {
+                            self.save_crdt(&existing.uuid, &doc);
+                        }
+                    }
                     tracing::info!("refreshed externally modified note {}", rel);
                     changed = true;
                 }
@@ -1526,6 +2114,7 @@ impl Vault {
                 s.deleted = true;
                 s.hash = String::new();
                 s.hlc = hlc;
+                self.remove_crdt(&u);
                 tracing::info!("tombstoned {} (file gone)", path);
                 changed = true;
             }
@@ -2031,6 +2620,7 @@ mod tests {
             assets: None,
             base_hash: None,
             forced: false,
+            crdt: None,
         };
         assert!(v.apply_update(&u, "peer").unwrap());
         let content = std::fs::read_to_string(g.0.join("from-peer.md")).unwrap();

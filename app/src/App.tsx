@@ -207,6 +207,16 @@ export default function App() {
     return m;
   }, [conflicts]);
 
+  // v0.5.3: the pending conflict on the OPEN note, if any. While present the
+  // editor is locked (read-only) until it is resolved.
+  const selectedConflict = useMemo(
+    () =>
+      selected
+        ? conflicts.find((c) => c.note_uuid === selected) ?? null
+        : null,
+    [selected, conflicts],
+  );
+
   const addLog = useCallback((line: string) => {
     setLog((l) => [...l.slice(-99), `${ts()}  ${line}`]);
   }, []);
@@ -233,59 +243,52 @@ export default function App() {
     }
   }, [addLog]);
 
+  // Show the conflict panel for a specific conflict, loading both versions
+  // for comparison.
+  const showConflict = useCallback((c: Conflict) => {
+    setConflictView(c);
+    setConflictParts(null);
+    void (async () => {
+      const [ours, theirs] = await Promise.all([
+        api
+          .readNote(c.note_uuid)
+          .then((n) => n.content)
+          .catch(() => "(this version was deleted)"),
+        api.conflictContent(c.id).catch(() => "(version unavailable)"),
+      ]);
+      setConflictParts({ ours, theirs });
+    })();
+  }, []);
+
   // Open the conflict panel for a note (the row's warning icon).
   const openConflict = useCallback(
     (uuid: string) => {
       const c = conflicts.find((x) => x.note_uuid === uuid);
       if (!c) return;
-      setConflictView(c);
-      setConflictParts(null);
-      void (async () => {
-        const [ours, theirs] = await Promise.all([
-          api
-            .readNote(c.note_uuid)
-            .then((n) => n.content)
-            .catch(() => "(this version was deleted)"),
-          api.conflictContent(c.id).catch(() => "(version unavailable)"),
-        ]);
-        setConflictParts({ ours, theirs });
-      })();
+      showConflict(c);
     },
-    [conflicts],
+    [conflicts, showConflict],
   );
+
+  // v0.5.3: when a conflict FIRST appears (after a sync), open the resolve
+  // dialog automatically — the user should not have to hunt for the warning
+  // icon. Conflicts already present at launch (or already seen and closed)
+  // are not re-shown.
+  const knownConflictsRef = useRef<Set<string> | null>(null);
+  useEffect(() => {
+    const ids = new Set(conflicts.map((c) => c.id));
+    const known = knownConflictsRef.current;
+    knownConflictsRef.current = ids;
+    if (known === null) return; // initial load: record, don't interrupt
+    if (conflictView) return; // a dialog is already on screen
+    const fresh = conflicts.filter((c) => !known.has(c.id));
+    if (fresh.length) showConflict(fresh[fresh.length - 1]); // newest
+  }, [conflicts, conflictView, showConflict]);
 
   const closeConflict = useCallback(() => {
     setConflictView(null);
     setConflictParts(null);
   }, []);
-
-  const doResolveConflict = useCallback(
-    async (keepTheirs: boolean) => {
-      const c = conflictView;
-      if (!c) return;
-      try {
-        await api.resolveConflict(c.id, keepTheirs);
-        addLog(
-          `conflict ${c.note_path}: kept ${keepTheirs ? `"${c.peer_name}"` : "this device's"} version`,
-        );
-        closeConflict();
-        await refresh();
-      } catch (e) {
-        setError(String(e));
-      }
-    },
-    [conflictView, addLog, closeConflict, refresh],
-  );
-
-  // Encrypted notes can't show their (ciphertext) content in the conflict
-  // panel, so it offers keep-mine / keep-theirs only.
-  const conflictEncrypted = useMemo(
-    () =>
-      conflictView
-        ? notes.some((n) => n.uuid === conflictView.note_uuid && n.encrypted)
-        : false,
-    [conflictView, notes],
-  );
 
   // Re-read the currently open note after a sync: the remote side may have
   // changed (or deleted) it, and the editor only follows the `doc` prop.
@@ -318,6 +321,37 @@ export default function App() {
       }
     }
   }, []);
+
+  const doResolveConflict = useCallback(
+    async (keepTheirs: boolean) => {
+      const c = conflictView;
+      if (!c) return;
+      try {
+        await api.resolveConflict(c.id, keepTheirs);
+        addLog(
+          `conflict ${c.note_path}: kept ${keepTheirs ? `"${c.peer_name}"` : "this device's"} version`,
+        );
+        closeConflict();
+        await refresh();
+        // the kept version (esp. "keep theirs") replaces the file: reload the
+        // open note so the editor shows it and unlocks
+        void refreshOpenNote();
+      } catch (e) {
+        setError(String(e));
+      }
+    },
+    [conflictView, addLog, closeConflict, refresh, refreshOpenNote],
+  );
+
+  // Encrypted notes can't show their (ciphertext) content in the conflict
+  // panel, so it offers keep-mine / keep-theirs only.
+  const conflictEncrypted = useMemo(
+    () =>
+      conflictView
+        ? notes.some((n) => n.uuid === conflictView.note_uuid && n.encrypted)
+        : false,
+    [conflictView, notes],
+  );
 
   useEffect(() => {
     let cancelled = false;
@@ -1483,6 +1517,21 @@ export default function App() {
           <div className="main-content">
             {selected ? (
             <div className="editor-area">
+              {selectedConflict && (
+                <div className="note-locked-banner">
+                  <WarnIcon size={14} />
+                  <span>
+                    Sync conflict — editing is locked. Choose a version to keep.
+                  </span>
+                  <button
+                    className="icon-btn"
+                    title="Open conflict"
+                    onClick={() => showConflict(selectedConflict)}
+                  >
+                    Resolve…
+                  </button>
+                </div>
+              )}
               {/* Preview / Raw Markdown toggle now lives in the Visual
                   settings section (gear -> Visual settings). */}
               <Editor
@@ -1492,6 +1541,7 @@ export default function App() {
                 live={live}
                 theme={theme}
                 lineNumbers={lineNumbers}
+                readOnly={!!selectedConflict}
                 onOpenNote={openWikiTarget}
                 onOpenTag={openTag}
                 onMediaError={setError}

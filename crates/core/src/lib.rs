@@ -1,5 +1,6 @@
 pub mod assets;
 pub mod conflict;
+pub mod crdt;
 pub mod crypto;
 pub mod faststart;
 pub mod frontmatter;

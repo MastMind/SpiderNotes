@@ -221,15 +221,16 @@ where
             // advertising the flag (not just "I understand the field") lets
             // the peer skip attaching blobs this side would refuse to store
             assets: download_media,
+            crdt: true,
         }
         .encode(),
     )
     .await?;
-    let peer_assets = match Msg::decode(&ss.recv_frame().await?)? {
-        Msg::HelloAck { name, hlc, assets, .. } => {
+    let (peer_assets, peer_crdt) = match Msg::decode(&ss.recv_frame().await?)? {
+        Msg::HelloAck { name, hlc, assets, crdt, .. } => {
             warn_clock_skew(&name, &hlc);
             report.peer_name = name;
-            assets
+            (assets, crdt)
         }
         other => anyhow::bail!("expected HelloAck, got {other:?}"),
     };
@@ -246,6 +247,25 @@ where
         Msg::Summaries { summaries } => summaries,
         other => anyhow::bail!("expected Summaries, got {other:?}"),
     };
+
+    // 0.5.3: exchange CRDT state vectors (only between capable peers — a
+    // 0.5.2 peer would read this frame as a protocol error).
+    let peer_states: std::collections::HashMap<spidernotes_core::Uuid, spidernotes_core::crdt::NoteState> =
+        if peer_crdt {
+            ss.send_frame(
+                &Msg::CrdtState {
+                    notes: vault.crdt_state_frame(),
+                }
+                .encode(),
+            )
+            .await?;
+            match Msg::decode(&ss.recv_frame().await?)? {
+                Msg::CrdtState { notes } => notes.into_iter().map(|n| (n.uuid, n)).collect(),
+                other => anyhow::bail!("expected CrdtState, got {other:?}"),
+            }
+        } else {
+            std::collections::HashMap::new()
+        };
 
     // heal stale merge bases before anything else: byte-identical content on
     // both sides is the newest shared version by definition
@@ -264,7 +284,12 @@ where
     let diverged = vault.diverged_from_base(&their_summaries);
     // asset_delta only when the peer can receive media: to an older peer
     // re-sending a note for missing files would change nothing
-    let delta = my_delta(&my_summaries, &their_summaries, &diverged, peer_assets);
+    let crdt_delta = if peer_crdt {
+        crate::protocol::crdt_delta(&vault.crdt_states(), &peer_states.iter().map(|(u, s)| (*u, s.sv.clone())).collect::<Vec<_>>())
+    } else {
+        Vec::new()
+    };
+    let delta = my_delta(&my_summaries, &their_summaries, &diverged, peer_assets, &crdt_delta);
     // P1-7: bound this session's payload. Notes are sent in delta order until
     // the budget is reached (always at least one, so progress is guaranteed);
     // the remainder is sent in a later session, which recomputes the delta
@@ -287,10 +312,20 @@ where
             };
             (Some(c), a)
         };
+        // 0.5.3: the note's full CRDT state travels with it (the receiver
+        // applies it as the content substrate; the markdown `content` stays
+        // the conflict-guard input and the 0.5.2 fallback)
+        let crdt_state = if peer_crdt && !s.deleted {
+            vault.crdt_full_state(&s.uuid)
+        } else {
+            None
+        };
+        let crdt_len: u64 = crdt_state.as_ref().map(|c| c.len() as u64).unwrap_or(0);
         let payload: u64 = content
             .as_ref()
             .map(|c| c.len() as u64)
             .unwrap_or(0)
+            + crdt_len
             + assets.iter().map(|a| a.b64.len() as u64).sum::<u64>();
         if !fits_in_session(sent, sent_bytes, payload, max_payload) {
             break; // budget reached: the rest goes in the next session
@@ -303,6 +338,7 @@ where
         let mut update = s.to_update(content);
         // a "keep ours" resolution travels until the peer adopts it
         update.forced = vault.is_forced(&s.uuid);
+        update.crdt = crdt_state;
         if !assets.is_empty() {
             update.assets = Some(assets);
         }
@@ -318,7 +354,11 @@ where
     loop {
         match Msg::decode(&ss.recv_frame().await?)? {
             Msg::Note { update } => {
-                let applied = vault.apply_update(&update, &report.peer_name)?;
+                let applied = vault.apply_update_peer(
+                    &update,
+                    &report.peer_name,
+                    peer_states.get(&update.uuid),
+                )?;
                 report.assets += receive_assets(vault, &update, applied, download_media)?;
                 if applied {
                     report.applied += 1;
@@ -348,8 +388,8 @@ where
     let mut ss = SecureStream::accept(stream, identity).await?;
     let mut report = SyncReport::default();
 
-    let peer_assets = match Msg::decode(&ss.recv_frame().await?)? {
-        Msg::Hello { device, name, hlc, assets } => {
+    let (peer_assets, peer_crdt) = match Msg::decode(&ss.recv_frame().await?)? {
+        Msg::Hello { device, name, hlc, assets, crdt } => {
             warn_clock_skew(&name, &hlc);
             if !trust.is_trusted(&device) {
                 let msg = format!("device {device} is not trusted; approve it in settings first");
@@ -357,7 +397,7 @@ where
                 anyhow::bail!("rejected untrusted device {device}");
             }
             report.peer_name = name;
-            assets
+            (assets, crdt)
         }
         other => anyhow::bail!("expected Hello, got {other:?}"),
     };
@@ -367,6 +407,7 @@ where
             name: identity.name.clone(),
             hlc: hello_hlc(vault),
             assets: download_media,
+            crdt: true,
         }
         .encode(),
     )
@@ -390,11 +431,35 @@ where
         .encode(),
     )
     .await?;
+    // 0.5.3: exchange CRDT state vectors (only between capable peers, and
+    // AFTER both summaries are on the wire — the initiator does the same).
+    let peer_states: std::collections::HashMap<spidernotes_core::Uuid, spidernotes_core::crdt::NoteState> =
+        if peer_crdt {
+            let peer_notes = match Msg::decode(&ss.recv_frame().await?)? {
+                Msg::CrdtState { notes } => notes,
+                other => anyhow::bail!("expected CrdtState, got {other:?}"),
+            };
+            ss.send_frame(
+                &Msg::CrdtState {
+                    notes: vault.crdt_state_frame(),
+                }
+                .encode(),
+            )
+            .await?;
+            peer_notes.into_iter().map(|n| (n.uuid, n)).collect()
+        } else {
+            std::collections::HashMap::new()
+        };
 
     // stream my delta (same rules as in sync_initiator: LWW winners plus
     // diverged versions, so conflicts are recorded on both sides)
     let diverged = vault.diverged_from_base(&their_summaries);
-    let delta = my_delta(&my_summaries, &their_summaries, &diverged, peer_assets);
+    let crdt_delta = if peer_crdt {
+        crate::protocol::crdt_delta(&vault.crdt_states(), &peer_states.iter().map(|(u, s)| (*u, s.sv.clone())).collect::<Vec<_>>())
+    } else {
+        Vec::new()
+    };
+    let delta = my_delta(&my_summaries, &their_summaries, &diverged, peer_assets, &crdt_delta);
     // P1-7: same per-session payload bound as in sync_initiator (see there).
     let mut sent = 0usize;
     let mut sent_bytes: u64 = 0;
@@ -414,10 +479,19 @@ where
             };
             (Some(c), a)
         };
+        // 0.5.3: the note's full CRDT state travels with it (see the
+        // initiator for the reasoning)
+        let crdt_state = if peer_crdt && !s.deleted {
+            vault.crdt_full_state(&s.uuid)
+        } else {
+            None
+        };
+        let crdt_len: u64 = crdt_state.as_ref().map(|c| c.len() as u64).unwrap_or(0);
         let payload: u64 = content
             .as_ref()
             .map(|c| c.len() as u64)
             .unwrap_or(0)
+            + crdt_len
             + assets.iter().map(|a| a.b64.len() as u64).sum::<u64>();
         if !fits_in_session(sent, sent_bytes, payload, max_payload) {
             break; // budget reached: the rest goes in the next session
@@ -430,6 +504,7 @@ where
         let mut update = s.to_update(content);
         // a "keep ours" resolution travels until the peer adopts it
         update.forced = vault.is_forced(&s.uuid);
+        update.crdt = crdt_state;
         if !assets.is_empty() {
             update.assets = Some(assets);
         }
@@ -444,7 +519,11 @@ where
     loop {
         match Msg::decode(&ss.recv_frame().await?)? {
             Msg::Note { update } => {
-                let applied = vault.apply_update(&update, &report.peer_name)?;
+                let applied = vault.apply_update_peer(
+                    &update,
+                    &report.peer_name,
+                    peer_states.get(&update.uuid),
+                )?;
                 report.assets += receive_assets(vault, &update, applied, download_media)?;
                 if applied {
                     report.applied += 1;
@@ -1320,5 +1399,188 @@ mod tests {
             let content_b = std::fs::read_to_string(env_b.dir.join(&name)).unwrap();
             assert_eq!(content_a, content_b, "{name} content must match");
         }
+    }
+
+    // ---------------------------------------------------------------------
+    // 0.5.3 CRDT mesh tests: multi-device convergence the old LWW+base
+    // model could not give (arbitrary sync order, offline catch-up,
+    // order-independent results).
+    // ---------------------------------------------------------------------
+
+    /// Sync two vaults in place (bidirectional one session). Lets a test
+    /// drive a MESH of three or more devices: `sync_pair(a,b); sync_pair(b,c);`
+    async fn sync_pair(a: &mut Vault, b: &mut Vault) {
+        let listener = SyncListener::bind_ephemeral().await.unwrap();
+        let port = listener.port();
+        let identity_a = a.device().clone();
+        let identity_b = b.device().clone();
+        let pub_b = identity_b.x25519_public;
+        let b_clone = b.clone();
+        let trust_b = TrustStore::memory();
+        trust_b.add(&identity_a.id, &identity_a.name).unwrap();
+
+        let server_task = tokio::spawn(async move {
+            let stream = listener.accept().await.unwrap();
+            let mut b = b_clone;
+            let report = sync_responder(
+                stream,
+                &identity_b,
+                &mut b,
+                &trust_b,
+                true,
+                DEFAULT_MAX_SESSION_PAYLOAD,
+            )
+            .await;
+            (report, b)
+        });
+
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        let _ra = sync_initiator(
+            tokio::net::TcpStream::connect(addr).await.unwrap(),
+            &identity_a,
+            pub_b,
+            a,
+            true,
+            DEFAULT_MAX_SESSION_PAYLOAD,
+        )
+        .await
+        .unwrap();
+        let (rb, b_updated) = server_task.await.unwrap();
+        rb.unwrap();
+        *b = b_updated;
+    }
+
+    /// The note body with the YAML frontmatter block (and its blank
+    /// separator line) stripped.
+    fn body_of(content: &str) -> String {
+        let lines: Vec<&str> = content.split('\n').collect();
+        if lines.first() == Some(&"---") {
+            if let Some(close) = lines[1..].iter().position(|l| *l == "---") {
+                return lines[close + 2..]
+                    .join("\n")
+                    .trim_start_matches('\n')
+                    .to_string();
+            }
+        }
+        content.to_string()
+    }
+
+    /// Seed a note on `a` and fan the base out to `b` and `c`.
+    async fn seed_mesh(
+        a: &mut Vault,
+        b: &mut Vault,
+        c: &mut Vault,
+        base: &str,
+    ) {
+        a.write("shared.md", base).unwrap();
+        sync_pair(a, b).await;
+        sync_pair(a, c).await;
+    }
+
+    #[tokio::test]
+    async fn three_vaults_converge_under_arbitrary_sync_order() {
+        // Three devices edit DISJOINT lines of one note from a common base,
+        // then sync in a non-star order (B-C, C-A, A-B). Every device must
+        // end with the union of the three edits — no conflict, no LWW loss.
+        let (env_a, mut a) = Env::new("tri-a");
+        let (env_b, mut b) = Env::new("tri-b");
+        let (env_c, mut c) = Env::new("tri-c");
+        seed_mesh(&mut a, &mut b, &mut c, "l1\nl2\nl3\nl4\nl5").await;
+
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        a.write("shared.md", "L1\nl2\nl3\nl4\nl5").unwrap(); // A: line 1
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        b.write("shared.md", "l1\nl2\nM3\nl4\nl5").unwrap(); // B: line 3
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        c.write("shared.md", "l1\nl2\nl3\nl4\nN5").unwrap(); // C: line 5
+
+        sync_pair(&mut b, &mut c).await;
+        sync_pair(&mut c, &mut a).await;
+        sync_pair(&mut a, &mut b).await;
+
+        let expected = "L1\nl2\nM3\nl4\nN5";
+        for v in [&a, &b, &c] {
+            assert!(v.conflicts().is_empty(), "disjoint edits must not conflict");
+        }
+        let full_a = std::fs::read_to_string(env_a.dir.join("shared.md")).unwrap();
+        let full_b = std::fs::read_to_string(env_b.dir.join("shared.md")).unwrap();
+        let full_c = std::fs::read_to_string(env_c.dir.join("shared.md")).unwrap();
+        // byte-identical on every device (same uuid frontmatter, same body)
+        assert_eq!(full_a, full_b);
+        assert_eq!(full_b, full_c);
+        assert_eq!(body_of(&full_a), expected, "the union of all three edits");
+    }
+
+    /// The same three disjoint edits, synced in two DIFFERENT orders, must
+    /// both converge to the byte-identical body (CRDT convergence is
+    /// order-independent — the core 0.5.3 guarantee).
+    async fn converge_with_order(order: u8) -> String {
+        let (_e1, mut d1) = Env::new("ord-1");
+        let (_e2, mut d2) = Env::new("ord-2");
+        let (e3, mut d3) = Env::new("ord-3");
+        seed_mesh(&mut d1, &mut d2, &mut d3, "l1\nl2\nl3\nl4").await;
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        d1.write("shared.md", "L1\nl2\nl3\nl4").unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        d2.write("shared.md", "l1\nM2\nl3\nl4").unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        d3.write("shared.md", "l1\nl2\nl3\nN4").unwrap();
+        match order {
+            // star through d1
+            0 => {
+                sync_pair(&mut d1, &mut d2).await;
+                sync_pair(&mut d1, &mut d3).await;
+                sync_pair(&mut d2, &mut d3).await;
+            }
+            // path d2 -> d3 -> d1
+            _ => {
+                sync_pair(&mut d2, &mut d3).await;
+                sync_pair(&mut d3, &mut d1).await;
+                sync_pair(&mut d1, &mut d2).await;
+            }
+        }
+        for v in [&d1, &d2, &d3] {
+            assert!(v.conflicts().is_empty(), "disjoint edits must not conflict");
+        }
+        body_of(&std::fs::read_to_string(e3.dir.join("shared.md")).unwrap())
+    }
+
+    #[tokio::test]
+    async fn mesh_converges_to_same_result_under_different_orders() {
+        let r1 = converge_with_order(0).await;
+        let r2 = converge_with_order(1).await;
+        assert_eq!(r1, "L1\nM2\nl3\nN4", "order 1 must converge to the union");
+        assert_eq!(r1, r2, "different sync orders must give the identical body");
+    }
+
+    #[tokio::test]
+    async fn offline_catchup_replays_every_edit() {
+        // A makes FIVE successive edits while offline; B idles. A single
+        // sync must transfer the whole history (not just the latest
+        // version): B ends with A's final content exactly.
+        let (env_a, mut a) = Env::new("off-a");
+        let (env_b, mut b) = Env::new("off-b");
+        a.write("log.md", "e0").unwrap();
+        sync_pair(&mut a, &mut b).await;
+
+        // offline: five edits, each building on the previous
+        for line in ["e1", "e2", "e3", "e4", "e5"] {
+            let prev =
+                body_of(&std::fs::read_to_string(env_a.dir.join("log.md")).unwrap());
+            let next = if prev.is_empty() {
+                line.to_string()
+            } else {
+                format!("{prev}\n{line}")
+            };
+            a.write("log.md", &next).unwrap();
+        }
+
+        sync_pair(&mut a, &mut b).await;
+
+        let final_a = body_of(&std::fs::read_to_string(env_a.dir.join("log.md")).unwrap());
+        let got_b = body_of(&std::fs::read_to_string(env_b.dir.join("log.md")).unwrap());
+        assert_eq!(got_b, final_a, "one sync must replay every offline edit");
+        assert_eq!(final_a, "e0\ne1\ne2\ne3\ne4\ne5");
+        assert!(b.conflicts().is_empty());
     }
 }

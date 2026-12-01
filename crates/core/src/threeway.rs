@@ -69,11 +69,23 @@ pub fn merge(base: &str, ours: &str, theirs: &str) -> Merge {
     let mut merged: Vec<String> = Vec::with_capacity(b.len() + combined.len());
     let mut bi = 0usize; // position in base
     for h in &combined {
-        if h.del_from < bi {
-            continue; // already covered by a previous hunk
+        let empty = h.del_from == h.del_to;
+        // A hunk is covered when a previous hunk already consumed its whole
+        // base span. Pure insertions (empty span) sit AT a position, so they
+        // are covered only strictly past it — two insertions at the same
+        // position are both kept (ours first, by sort order).
+        if (empty && h.del_from < bi) || (!empty && h.del_to <= bi) {
+            continue;
         }
-        merged.extend_from_slice(&b[bi..h.del_from]);
-        merged.extend_from_slice(&h.insert);
+        merged.extend_from_slice(&b[bi..h.del_from.max(bi)]);
+        if h.del_from >= bi {
+            merged.extend_from_slice(&h.insert);
+        } else {
+            // Partially covered: the covered prefix carried an identical
+            // per-line change (hunks_overlap allows this only for
+            // line-for-line replacements), so apply the uncovered tail.
+            merged.extend_from_slice(&h.insert[bi - h.del_from..]);
+        }
         bi = h.del_to;
     }
     merged.extend_from_slice(&b[bi..]);
@@ -149,6 +161,13 @@ fn diff(a: &[String], b: &[String]) -> Vec<Hunk> {
 
 /// Do any hunk pairs touch overlapping base regions? Pure insertions at the
 /// same position (empty ranges) do NOT conflict — both are kept.
+///
+/// Overlapping delete ranges conflict ONLY when the sides disagree about
+/// the overlapping base lines. The LCS may bundle neighbouring changes into
+/// one hunk on one side and split them on the other, so "overlap" is not
+/// enough: for line-for-line replacements we compare the overlapping lines
+/// and let identical per-line changes through (e.g. both sides rewrote the
+/// same line identically, plus disjoint edits around it must merge).
 fn hunks_overlap(a: &[Hunk], b: &[Hunk]) -> bool {
     for x in a {
         for y in b {
@@ -166,13 +185,30 @@ fn hunks_overlap(a: &[Hunk], b: &[Hunk]) -> bool {
                 if x.del_from > y.del_from && x.del_from <= y.del_to {
                     return true;
                 }
-            } else if y_empty {
+                continue;
+            }
+            if y_empty {
+                // y inserts inside x's deleted span
                 if y.del_from > x.del_from && y.del_from <= x.del_to {
                     return true;
                 }
-            } else if x.del_from < y.del_to && y.del_from < x.del_to {
-                return true;
+                continue;
             }
+            // Both delete some base range.
+            let lo = x.del_from.max(y.del_from);
+            let hi = x.del_to.min(y.del_to);
+            if lo >= hi {
+                continue; // disjoint base ranges
+            }
+            // Ranges overlap. Conflict unless both are line-for-line
+            // replacements AND they agree on every overlapping base line
+            // (a line-for-line hunk maps base line i to insert[i - del_from]).
+            let x_lf = x.insert.len() == x.del_to - x.del_from;
+            let y_lf = y.insert.len() == y.del_to - y.del_from;
+            if x_lf && y_lf && (lo..hi).all(|i| x.insert[i - x.del_from] == y.insert[i - y.del_from]) {
+                continue; // identical per-line change in the overlap
+            }
+            return true;
         }
     }
     false
@@ -181,6 +217,45 @@ fn hunks_overlap(a: &[Hunk], b: &[Hunk]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bundled_hunk_with_shared_inner_change_merges() {
+        // The LCS bundles two neighbouring changes into ONE hunk on one side
+        // (l1->L1 and l2->A2) while the other side splits them (l2->A2 plus
+        // the disjoint l4->L4). The shared inner change (l2->A2) must not
+        // read as an overlap conflict.
+        let base = "---\nid: x\n---\nl1\nl2\nl3\nl4";
+        let mine = "---\nid: x\n---\nl1\nA2\nl3\nL4";
+        let theirs = "---\nid: x\n---\nL1\nA2\nl3\nl4";
+        match merge(base, mine, theirs) {
+            Merge::Ok(m) => assert_eq!(m, "---\nid: x\n---\nL1\nA2\nl3\nL4"),
+            Merge::Conflict => panic!("bundled identical change must not conflict"),
+        }
+    }
+
+    #[test]
+    fn partial_hunk_overlap_applies_tail() {
+        // ours changes lines 0 and 3; theirs changes lines 0 and 1 (the LCS
+        // bundles them). Line 0 is the identical shared change; the merge
+        // must keep line1=B (theirs) and line3=X (ours).
+        let base = "a\nb\nc\nd";
+        let ours = "A\nb\nc\nX";
+        let theirs = "A\nB\nc\nd";
+        match merge(base, ours, theirs) {
+            Merge::Ok(m) => assert_eq!(m, "A\nB\nc\nX"),
+            Merge::Conflict => panic!("shared identical change must not conflict"),
+        }
+    }
+
+    #[test]
+    fn bundled_hunk_disagreement_still_conflicts() {
+        // same shape as bundled_hunk_with_shared_inner_change_merges, but
+        // the inner shared line differs -> a real conflict
+        let base = "a\nb\nc";
+        let ours = "a\nA2\nc";
+        let theirs = "A1\nB2\nc";
+        assert_eq!(merge(base, ours, theirs), Merge::Conflict);
+    }
 
     #[test]
     fn unchanged_side_wins_verbatim() {
