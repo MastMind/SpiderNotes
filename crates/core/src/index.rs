@@ -112,6 +112,7 @@ mod tests {
                 preview: "P".into(),
                 encrypted: false,
                 assets: Vec::new(),
+                base_hash: None,
             },
         );
         idx.save(&t.0).unwrap();

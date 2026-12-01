@@ -50,6 +50,7 @@ mod tests {
             preview: String::new(),
             encrypted: false,
             assets: Vec::new(),
+            base_hash: None,
         }
     }
 

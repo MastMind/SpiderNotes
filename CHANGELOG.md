@@ -3,6 +3,35 @@
 All notable changes to SpiderNotes are documented here. The format is grouped
 by release; within a release, items are grouped by theme.
 
+## [0.5.1] — Same-fragment edits always ask
+
+Fixes a gap in the v0.5.0 conflict logic: when the two devices' merge bases
+disagreed (older app versions never advanced the sender's base), the
+three-way merge ran against an unverified common ancestor — two devices
+editing the same fragment could silently let last-writer-wins pick a winner
+on one side while the other side showed a conflict dialog. When
+auto-resolution is impossible, it now always asks.
+
+- **Unverified common ancestor never auto-resolves:** sync summaries and
+  updates now carry the sha256 of each side's merge-base sidecar
+  (`base_hash`; older peers simply omit the field). When the two bases
+  disagree and the contents differ, the merge becomes a conflict the user
+  resolves (keep mine / keep theirs) instead of silently picking a winner.
+  Identical content is a no-op.
+- **Stale bases self-heal:** when both sides hold byte-identical content,
+  that content is the newest shared version by definition — the base is
+  advanced on the next sync, so the always-ask state does not persist for
+  notes that are actually in sync.
+- **Sender-side base only moves when adopted:** the sender advances its own
+  base only when the peer will actually adopt the sent version (no peer
+  record, tombstone resurrection, or the peer holds exactly its own base and
+  we win LWW), so normal flows no longer drift out of sync.
+- **Merge results carry the pre-merge base hash:** a merged version sent to a
+  peer whose base is still the pre-merge one verifies cleanly instead of
+  looking like an unverified ancestor.
+- **Disjoint auto-merge is unchanged:** verified bases still merge different
+  parts automatically; same-line edits still conflict.
+
 ## [0.5.0] — Sync data-integrity release
 
 This release is focused on one goal: **the app must never silently lose a

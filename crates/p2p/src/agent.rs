@@ -51,6 +51,39 @@ fn fits_in_session(sent: usize, sent_bytes: u64, payload: u64, budget: u64) -> b
     sent == 0 || sent_bytes + payload <= budget
 }
 
+/// Will the peer adopt the version we are about to send (making it the
+/// newest version BOTH sides share — the new merge base)? Adopted when the
+/// peer has no record yet, resurrects a tombstone, or holds exactly its own
+/// base (the `ours == base` fast path) — in each case only when our version
+/// wins LWW. A forced diverged send is NOT adopted: the peer keeps its own
+/// version, and the old base stays the correct common ancestor. Without the
+/// sender-side base, the device that created a note would keep no base and a
+/// first divergent edit could be silently lost to LWW.
+fn peer_will_adopt(
+    s: &NoteSummary,
+    t: Option<&NoteSummary>,
+    diverged: &[spidernotes_core::Uuid],
+) -> bool {
+    match t {
+        None => true, // no peer record: it will adopt ours
+        Some(t) => {
+            if !spidernotes_core::merge::a_beats_b(s, t) {
+                return false; // the peer's copy wins LWW: it keeps its own
+            }
+            if t.deleted {
+                return true; // resurrection adopts our live version
+            }
+            match &t.base_hash {
+                // The peer holds exactly its base: the fast path adopts ours.
+                Some(bh) => t.hash == *bh,
+                // An older peer carries no base hash: fall back to the
+                // legacy heuristic (a forced diverged send is not adopted).
+                None => !diverged.contains(&s.uuid),
+            }
+        }
+    }
+}
+
 /// The media files a note should carry in its update: everything the note's
 /// summary lists (cached at write time, so no re-hashing here) that the
 /// peer's summary does not already claim with the same bytes (missing or
@@ -214,6 +247,13 @@ where
         other => anyhow::bail!("expected Summaries, got {other:?}"),
     };
 
+    // heal stale merge bases before anything else: byte-identical content on
+    // both sides is the newest shared version by definition
+    vault.reconcile_bases(&their_summaries);
+    // re-read after the heal: the summaries we stream below must carry the
+    // corrected base hashes
+    let my_summaries = vault.notes();
+
     // stream my delta
     // Both sides diverged from the shared base -> send even the OLDER copy,
     // so the peer records the conflict (with content) instead of silently
@@ -253,13 +293,7 @@ where
             break; // budget reached: the rest goes in the next session
         }
         if let Some(c) = &content {
-            // Remember the sent version as the merge base only when the peer
-            // will actually adopt it. A forced send (both sides diverged)
-            // does not move the base: the peer keeps its own version, and
-            // the old base stays the correct common ancestor. Without the
-            // sender-side base, the device that created a note would keep no
-            // base and a first divergent edit could be silently lost to LWW.
-            if !diverged.iter().any(|f| *f == s.uuid) {
+            if peer_will_adopt(s, their_summaries.iter().find(|t| t.uuid == s.uuid), &diverged) {
                 vault.set_base(&s.uuid, c)?;
             }
         }
@@ -337,6 +371,9 @@ where
         Msg::Summaries { summaries } => summaries,
         other => anyhow::bail!("expected Summaries, got {other:?}"),
     };
+    // heal stale merge bases before computing (and sending) anything: the
+    // summaries we stream must carry the corrected base hashes
+    vault.reconcile_bases(&their_summaries);
     let my_summaries = vault.notes();
     ss.send_frame(
         &Msg::Summaries {
@@ -378,7 +415,7 @@ where
             break; // budget reached: the rest goes in the next session
         }
         if let Some(c) = &content {
-            if !diverged.iter().any(|f| *f == s.uuid) {
+            if peer_will_adopt(s, their_summaries.iter().find(|t| t.uuid == s.uuid), &diverged) {
                 vault.set_base(&s.uuid, c)?;
             }
         }
@@ -738,6 +775,104 @@ mod tests {
                 v.conflict_content(&cs[0].id).unwrap().contains(other),
                 "peer's version must be recoverable"
             );
+        }
+        let _ = env_b;
+    }
+
+    #[tokio::test]
+    async fn desynced_base_conflicts_on_both_sides_not_silent_lww() {
+        // Regression for the v0.5.0 LWW gap over the wire: A's merge base
+        // lags behind B's — the state an OLDER app version leaves in an
+        // existing vault (it never advanced the sender's base). Both sides
+        // then edit the same line: neither side may silently win — each must
+        // keep its own version live and record the peer's as a conflict
+        // (always ask when the common ancestor is unverified).
+        let (env_a, mut vault_a) = Env::new("desync-a");
+        let shared = vault_a.write("shared.md", "l1\nl2\nl3").unwrap();
+        let (env_b, mut vault_b) = Env::new("desync-b");
+        let (_ra, _rb, mut vault_b) = sync_once(&mut vault_a, &mut vault_b).await;
+        let v0_file = std::fs::read_to_string(env_a.dir.join("shared.md")).unwrap();
+
+        // A edits; B adopts (B's base becomes A's edit, A's base advances too
+        // — then we rewind A's base to simulate the old binary's vault).
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        vault_a.write("shared.md", "l1\nA2\nl3").unwrap();
+        let (_ra2, _rb2, mut vault_b) = sync_once(&mut vault_a, &mut vault_b).await;
+        vault_a.set_base(&shared.uuid, &v0_file).unwrap();
+        assert_ne!(
+            vault_a.get(&shared.uuid).unwrap().base_hash,
+            vault_b.get(&shared.uuid).unwrap().base_hash,
+            "precondition: the bases must disagree"
+        );
+
+        // Both sides edit the SAME line (differently) on top of A's edit.
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        vault_a.write("shared.md", "l1\nA2x\nl3").unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        vault_b.write("shared.md", "l1\nB2\nl3").unwrap();
+
+        let (_ra3, _rb3, vault_b) = sync_once(&mut vault_a, &mut vault_b).await;
+        // each side keeps its own version live ...
+        let content_a = std::fs::read_to_string(env_a.dir.join("shared.md")).unwrap();
+        assert!(content_a.contains("A2x"), "A's version must stay live");
+        let content_b = std::fs::read_to_string(env_b.dir.join("shared.md")).unwrap();
+        assert!(content_b.contains("B2"), "B's version must stay live");
+        // ... and each records the peer's version as a conflict (both asked)
+        for (v, peer, other) in [
+            (&vault_a, "desync-b", "B2"),
+            (&vault_b, "desync-a", "A2x"),
+        ] {
+            let cs = v.conflicts();
+            assert_eq!(cs.len(), 1, "one pending conflict per side");
+            assert_eq!(cs[0].peer_name, peer);
+            assert!(
+                v.conflict_content(&cs[0].id).unwrap().contains(other),
+                "peer's version must be recoverable"
+            );
+        }
+        let _ = env_b;
+    }
+
+    #[tokio::test]
+    async fn desynced_base_heals_on_sync_and_auto_merge_survives() {
+        // The same stale-base desync, but neither side edited after it: the
+        // content is byte-identical, so the sync must heal the stale base
+        // (reconcile_bases) — and a later DISJOINT edit must auto-merge with
+        // no conflict (the pre-existing good behaviour must survive the heal).
+        let (env_a, mut vault_a) = Env::new("heal-a");
+        let shared = vault_a.write("shared.md", "l1\nl2\nl3\nl4").unwrap();
+        let (env_b, mut vault_b) = Env::new("heal-b");
+        let (_ra, _rb, mut vault_b) = sync_once(&mut vault_a, &mut vault_b).await;
+        let v0_file = std::fs::read_to_string(env_a.dir.join("shared.md")).unwrap();
+
+        // A edits; B adopts; then rewind A's base (old-binary desync).
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        vault_a.write("shared.md", "l1\nA2\nl3\nl4").unwrap();
+        let (_ra2, _rb2, mut vault_b) = sync_once(&mut vault_a, &mut vault_b).await;
+        vault_a.set_base(&shared.uuid, &v0_file).unwrap();
+
+        // Heal sync: content is identical on both sides -> A's stale base is
+        // advanced to the shared content.
+        let (_ra3, _rb3, mut vault_b) = sync_once(&mut vault_a, &mut vault_b).await;
+        assert_eq!(
+            vault_a.get(&shared.uuid).unwrap().base_hash,
+            vault_b.get(&shared.uuid).unwrap().base_hash,
+            "the stale base must be healed"
+        );
+
+        // Disjoint edits on both sides -> three-way merge on both sides of
+        // the SAME session, no conflict.
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        vault_a.write("shared.md", "L1\nA2\nl3\nl4").unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        vault_b.write("shared.md", "l1\nA2\nl3\nL4").unwrap();
+        let (_ra4, _rb4, vault_b) = sync_once(&mut vault_a, &mut vault_b).await;
+        for v in [&vault_a, &vault_b] {
+            assert!(v.conflicts().is_empty(), "disjoint edits must not conflict");
+        }
+        for env in [&env_a, &env_b] {
+            let c = std::fs::read_to_string(env.dir.join("shared.md")).unwrap();
+            assert!(c.contains("L1") && c.contains("L4") && c.contains("A2"), "{c}");
         }
         let _ = env_b;
     }

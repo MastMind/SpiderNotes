@@ -66,6 +66,14 @@ pub struct NoteSummary {
     /// files / older peers simply have no list yet.
     #[serde(default)]
     pub assets: Vec<AssetRef>,
+    /// sha256 of the merge-base sidecar (the last version this device shared
+    /// with the peer), in the same hash space as `hash`. Carried in the sync
+    /// summaries: when the two sides' base hashes disagree, the common
+    /// ancestor is unverified and the merge must not auto-resolve (see
+    /// `Vault::threeway`) — it becomes a conflict instead of a silent LWW.
+    /// `default`: older index files / older peers have no base hash.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_hash: Option<String>,
 }
 
 /// Maximum length of the list-row preview (before the ellipsis).
@@ -187,6 +195,11 @@ pub struct NoteUpdate {
     /// `default`: older peers do not understand the field and ignore it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assets: Option<Vec<AssetBlob>>,
+    /// The sender's merge-base hash (see `NoteSummary::base_hash`): lets the
+    /// receiver verify the common ancestor before auto-resolving.
+    /// `default`: older peers do not send it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_hash: Option<String>,
 }
 
 impl NoteSummary {
@@ -199,6 +212,7 @@ impl NoteSummary {
             deleted: self.deleted,
             content,
             assets: None,
+            base_hash: self.base_hash.clone(),
         }
     }
 }
@@ -253,6 +267,7 @@ mod tests {
             preview: "p".into(),
             encrypted: false,
             assets: Vec::new(),
+            base_hash: None,
         };
         let u = s.to_update(Some("body".into()));
         let json = serde_json::to_string(&u).unwrap();

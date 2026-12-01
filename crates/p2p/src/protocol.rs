@@ -92,6 +92,7 @@ mod tests {
             preview: String::new(),
             encrypted: false,
             assets: Vec::new(),
+            base_hash: None,
         }
     }
 
@@ -129,6 +130,7 @@ mod tests {
                 preview: String::new(),
                 encrypted: false,
                 assets: Vec::new(),
+                base_hash: None,
             },
             NoteSummary {
                 uuid: u2,
@@ -140,6 +142,7 @@ mod tests {
                 preview: String::new(),
                 encrypted: false,
                 assets: Vec::new(),
+                base_hash: None,
             },
         ];
         let theirs = vec![NoteSummary {
@@ -152,6 +155,7 @@ mod tests {
             preview: String::new(),
             encrypted: false,
             assets: Vec::new(),
+            base_hash: None,
         }];
         let d = my_delta(&mine, &theirs, &[], false);
         let uuids: Vec<Uuid> = d.iter().map(|s| s.uuid).collect();
@@ -185,6 +189,7 @@ mod tests {
                 path: ".assets/a.png".into(),
                 hash: "abc".into(),
             }],
+            base_hash: None,
         }];
         let theirs = vec![NoteSummary {
             uuid: u,
@@ -196,6 +201,7 @@ mod tests {
             preview: String::new(),
             encrypted: false,
             assets: Vec::new(),
+            base_hash: None,
         }];
         // without the asset-delta flag (peer cannot receive media) no re-send
         assert!(my_delta(&mine, &theirs, &[], false).is_empty());
@@ -218,6 +224,7 @@ mod tests {
             preview: String::new(),
             encrypted: false,
             assets: Vec::new(),
+            base_hash: None,
         }];
         let theirs = vec![NoteSummary {
             uuid: u,
@@ -229,6 +236,7 @@ mod tests {
             preview: String::new(),
             encrypted: false,
             assets: Vec::new(),
+            base_hash: None,
         }];
         assert!(my_delta(&mine, &theirs, &[], false).is_empty());
         let d = my_delta(&mine, &theirs, &[u], false);

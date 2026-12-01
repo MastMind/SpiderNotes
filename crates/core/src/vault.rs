@@ -122,6 +122,13 @@ impl Vault {
     /// All known notes (live + tombstones) with their current summaries.
     pub fn notes(&self) -> Vec<NoteSummary> {
         let mut v: Vec<NoteSummary> = self.index.notes.values().cloned().collect();
+        // Old index entries (written before base_hash existed) carry no base
+        // hash: recover it from the sidecar so sync summaries stay complete.
+        for s in &mut v {
+            if !s.deleted && s.base_hash.is_none() {
+                s.base_hash = self.base_hash_of(&s.uuid);
+            }
+        }
         v.sort_by(|a, b| a.path.cmp(&b.path));
         v
     }
@@ -274,6 +281,8 @@ impl Vault {
             preview,
             encrypted: frontmatter::is_encrypted(content),
             assets: self.assets_of(content),
+            // a local edit does not move the merge base
+            base_hash: self.base_hash_of(&uuid),
         };
         self.index.notes.insert(uuid, summary.clone());
         // a local write is the newest state on the path: any other live uuid
@@ -310,6 +319,7 @@ impl Vault {
             preview: String::new(),
             encrypted: s.encrypted,
             assets: Vec::new(),
+            base_hash: None,
         };
         self.index.notes.insert(*uuid, summary.clone());
         // a deleted note has no shared base and no pending conflicts
@@ -393,6 +403,8 @@ impl Vault {
             preview,
             encrypted: s.encrypted,
             assets,
+            // a rename does not move the merge base
+            base_hash: s.base_hash,
         };
         self.index.notes.insert(*uuid, summary.clone());
         // the rename is the newest state on the destination path
@@ -471,6 +483,7 @@ impl Vault {
                     preview: s.preview,
                     encrypted: s.encrypted,
                     assets: s.assets,
+                    base_hash: s.base_hash,
                 },
             );
         }
@@ -561,6 +574,9 @@ impl Vault {
             preview: String::new(),
             encrypted: false,
             assets: Vec::new(),
+            // the adopt branch's write_base fills it after the insert below
+            // (the merged branch sets its own summary explicitly)
+            base_hash: None,
         };
         let beats_uuid = crate::merge::remote_should_apply(self.index.notes.get(&u.uuid), &incoming);
         let beats_path = self
@@ -624,6 +640,7 @@ impl Vault {
                         preview: String::new(),
                         encrypted: false,
                         assets: Vec::new(),
+                        base_hash: None,
                     },
                 );
                 self.save_index()?;
@@ -739,12 +756,15 @@ impl Vault {
                             preview,
                             encrypted: frontmatter::is_encrypted(&m),
                             assets: self.assets_of(&m),
+                            // the merge was derived AGAINST the pre-merge
+                            // base: the updates we send must carry that hash,
+                            // so the peer (whose base is still the pre-merge
+                            // one) can verify the common ancestor. The base
+                            // advances to the merge result once both sides
+                            // hold it (reconcile_bases / the peer's own merge).
+                            base_hash: self.base_hash_of(&u.uuid),
                         },
                     );
-                    // the peer holds its own (line-order-equivalent) merge
-                    // result; it is the newest version both sides share (store
-                    // the base as the on-disk content, frontmatter included)
-                    self.write_base(&u.uuid, &with_id)?;
                 }
                 // Identical versions (nothing to do), or overlapping edits /
                 // an un-mergeable move (the peer's version is in the conflict
@@ -839,6 +859,23 @@ impl Vault {
             // We did not change since the shared version: take the peer's.
             return Ok(MergeOutcome::Adopt);
         }
+        // Verify the common ancestor. The peer's update carries the hash of
+        // ITS base sidecar (NoteSummary::base_hash). If it disagrees with the
+        // base we hold, the version we would merge against is not the one
+        // both sides actually shared — and a three-way result is only as good
+        // as that base: a wrong base can silently discard one side's edits
+        // (the v0.5.0 LWW gap). With an unverified common ancestor we never
+        // auto-resolve: identical content needs no merge at all (and
+        // reconcile_bases heals the stale base), otherwise the user decides.
+        if let Some(peer_base) = &u.base_hash {
+            if peer_base.as_str() != body_hash(&base) {
+                if theirs == ours {
+                    return Ok(MergeOutcome::Noop);
+                }
+                self.record_conflict(u, &p, theirs, peer_name);
+                return Ok(MergeOutcome::Conflict);
+            }
+        }
         // Both sides may have diverged. Note: `theirs == base` (the peer
         // reverted to the shared version) is NOT a special case — the merge
         // below resolves it to "keep ours", and writing ours under a fresh HLC
@@ -868,7 +905,11 @@ impl Vault {
     }
 
     /// Write a clean merge result: fresh HLC (newer than both sides, the
-    /// clock already absorbed the peer's) + base sidecar = the merge result.
+    /// clock already absorbed the peer's). The base sidecar KEEPS the
+    /// pre-merge version: the merge was derived against it, so outgoing
+    /// updates must carry its hash for the peer's verification; it advances
+    /// to the merge result once both sides hold that result (reconcile_bases
+    /// / the peer's own merge).
     fn write_merged(&mut self, u: &NoteUpdate, merged: &str) -> Result<()> {
         let hlc = self.next_clock();
         let with_id = frontmatter::ensure_id(merged, &u.uuid.to_string());
@@ -895,9 +936,10 @@ impl Vault {
                 preview,
                 encrypted: frontmatter::is_encrypted(merged),
                 assets: self.assets_of(merged),
+                // see the function doc: the base stays the pre-merge version
+                base_hash: self.base_hash_of(&u.uuid),
             },
         );
-        self.write_base(&u.uuid, &with_id)?;
         self.reconcile_path(&u.path)?;
         self.save_index()?;
         Ok(())
@@ -1033,6 +1075,7 @@ impl Vault {
                 preview,
                 encrypted: frontmatter::is_encrypted(&content),
                 assets: self.assets_of(&content),
+                base_hash: Some(body_hash(&content)),
             },
         );
         self.reconcile_path(&path)?;
@@ -1096,9 +1139,19 @@ impl Vault {
         std::fs::read_to_string(self.base_path(uuid)).ok()
     }
 
-    fn write_base(&self, uuid: &Uuid, content: &str) -> Result<()> {
+    /// sha256 of the base sidecar (the hash carried in
+    /// `NoteSummary::base_hash`), or `None` when no base is recorded.
+    fn base_hash_of(&self, uuid: &Uuid) -> Option<String> {
+        self.read_base(uuid).map(|c| body_hash(&c))
+    }
+
+    fn write_base(&mut self, uuid: &Uuid, content: &str) -> Result<()> {
         let p = self.base_path(uuid);
         atomic_write(&p, content.as_bytes())?;
+        // keep the index in step so the next summary carries the base hash
+        if let Some(s) = self.index.notes.get_mut(uuid) {
+            s.base_hash = Some(body_hash(content));
+        }
         Ok(())
     }
 
@@ -1145,8 +1198,44 @@ impl Vault {
         out
     }
 
-    fn remove_base(&self, uuid: &Uuid) {
+    /// Self-heal stale merge bases. When the peer's summary for a note is
+    /// byte-identical to our live content, that content is by definition the
+    /// newest version both sides share — if our base sidecar lags behind it,
+    /// advance the base. Without this, a base that was never advanced (e.g. by
+    /// an older version of the app) would keep flagging the common ancestor as
+    /// unverified (see `threeway`) and force a conflict on every sync of that
+    /// note even though both sides hold exactly the same version.
+    pub fn reconcile_bases(&mut self, peer: &[NoteSummary]) {
+        let to_heal: Vec<(Uuid, String)> = self
+            .index
+            .notes
+            .values()
+            .filter(|s| !s.deleted)
+            .filter_map(|s| {
+                let Ok(ours) = std::fs::read_to_string(self.abs_path(&s.path)) else {
+                    return None;
+                };
+                let h = body_hash(&ours);
+                let p = peer.iter().find(|p| p.uuid == s.uuid)?;
+                if p.deleted || p.hash != h {
+                    return None; // not byte-identical: nothing to anchor on
+                }
+                (self.base_hash_of(&s.uuid).as_deref() != Some(h.as_str()))
+                    .then_some((s.uuid, ours))
+            })
+            .collect();
+        for (uuid, content) in to_heal {
+            if self.write_base(&uuid, &content).is_ok() {
+                let _ = self.save_index();
+            }
+        }
+    }
+
+    fn remove_base(&mut self, uuid: &Uuid) {
         let _ = std::fs::remove_file(self.base_path(uuid));
+        if let Some(s) = self.index.notes.get_mut(uuid) {
+            s.base_hash = None;
+        }
     }
 
     /// Enforce the path invariant: at most one LIVE note per path. The live
@@ -1251,6 +1340,8 @@ impl Vault {
                     preview,
                     encrypted: frontmatter::is_encrypted(&content),
                     assets: self.assets_of(&content),
+                    // a re-adopted file may carry a base sidecar from before
+                    base_hash: self.base_hash_of(&uuid),
                 };
                 self.index.notes.insert(uuid, summary);
                 tracing::info!("indexed new note {}", rel);
@@ -1281,6 +1372,8 @@ impl Vault {
                     preview,
                     encrypted: frontmatter::is_encrypted(&content),
                     assets: self.assets_of(&content),
+                    // a re-adopted file may carry a base sidecar from before
+                    base_hash: self.base_hash_of(&uuid),
                 };
                 self.index.notes.insert(uuid, summary);
                 tracing::info!(
@@ -1309,6 +1402,8 @@ impl Vault {
                         preview,
                         encrypted: frontmatter::is_encrypted(&content),
                         assets: self.assets_of(&content),
+                        // an external edit does not move the merge base
+                        base_hash: existing.base_hash,
                     };
                     self.index.notes.insert(existing.uuid, summary);
                     tracing::info!("refreshed externally modified note {}", rel);
@@ -1835,6 +1930,7 @@ mod tests {
             deleted: false,
             content: Some("# From peer".into()),
             assets: None,
+            base_hash: None,
         };
         assert!(v.apply_update(&u, "peer").unwrap());
         let content = std::fs::read_to_string(g.0.join("from-peer.md")).unwrap();
@@ -2111,6 +2207,109 @@ mod tests {
         assert!(std::fs::read_to_string(ga.0.join("n.md"))
             .unwrap()
             .contains("B1"));
+    }
+
+    #[test]
+    fn unverified_base_never_silently_lwws() {
+        // Regression for the v0.5.0 LWW gap: an older version of the app did
+        // not advance the SENDER's merge base, so after A's version was
+        // adopted by B, A's base (V0) lags behind B's base (A's edit V1). In
+        // that state both sides edit the same line: the common ancestor is
+        // unverified, so neither side may auto-resolve — each keeps its own
+        // version live and records the peer's version as a conflict (always
+        // ask, never silently pick a winner).
+        let (mut a, ga) = mk_vault();
+        let s = a.write("n.md", "l1\nl2\nl3").unwrap();
+        let (mut b, gb) = mk_vault();
+        let (uuid, _v0_file) = share(&mut a, &mut b, "n.md");
+
+        // A edits line 2; B adopts A's version (B's base becomes V1), while
+        // A's base stays V0 — the state an older app version leaves behind.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let sa = a.write("n.md", "l1\nA2\nl3").unwrap();
+        let a_file = std::fs::read_to_string(ga.0.join("n.md")).unwrap();
+        assert!(b.apply_update(&sa.to_update(Some(a_file)), "a").unwrap());
+        let ha = a.get(&uuid).unwrap().base_hash.clone();
+        let hb = b.get(&uuid).unwrap().base_hash.clone();
+        assert_ne!(ha, hb, "precondition: the bases must disagree");
+
+        // B edits the SAME line (differently) on top of A's version.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let sb = b.write("n.md", "l1\nB2\nl3").unwrap();
+
+        // A receives B's version: B's base (V1) != A's stale base (V0) ->
+        // unverified ancestor -> conflict, ours stays live.
+        let theirs_b = std::fs::read_to_string(gb.0.join("n.md")).unwrap();
+        assert!(!a.apply_update(&sb.to_update(Some(theirs_b)), "b").unwrap());
+        assert!(
+            std::fs::read_to_string(ga.0.join("n.md"))
+                .unwrap()
+                .contains("A2"),
+            "A's version must stay live"
+        );
+        let ca = a.conflicts();
+        assert_eq!(ca.len(), 1);
+        assert_eq!(ca[0].note_uuid, uuid);
+        assert!(a.conflict_content(&ca[0].id).unwrap().contains("B2"));
+
+        // B receives A's version: symmetric — conflict, ours stays live.
+        let sa2 = a.get(&uuid).unwrap();
+        let theirs_a = std::fs::read_to_string(ga.0.join("n.md")).unwrap();
+        assert!(!b.apply_update(&sa2.to_update(Some(theirs_a)), "a").unwrap());
+        assert!(
+            std::fs::read_to_string(gb.0.join("n.md"))
+                .unwrap()
+                .contains("B2"),
+            "B's version must stay live"
+        );
+        let cb = b.conflicts();
+        assert_eq!(cb.len(), 1);
+        assert_eq!(cb[0].note_uuid, uuid);
+        assert!(b.conflict_content(&cb[0].id).unwrap().contains("A2"));
+        let _ = s;
+    }
+
+    #[test]
+    fn reconcile_bases_heals_stale_base_and_restores_auto_merge() {
+        let (mut a, ga) = mk_vault();
+        a.write("n.md", "l1\nl2\nl3\nl4").unwrap();
+        let (mut b, gb) = mk_vault();
+        let (uuid, _v0_file) = share(&mut a, &mut b, "n.md");
+
+        // Simulate the old-binary desync: A's base points at an older version
+        // than the one both sides actually hold (content is still identical).
+        a.set_base(&uuid, "an older version").unwrap();
+        let (ha, hb) = (a.notes(), b.notes());
+        assert_ne!(
+            ha.iter().find(|x| x.uuid == uuid).unwrap().base_hash,
+            hb.iter().find(|x| x.uuid == uuid).unwrap().base_hash,
+            "precondition: the bases must disagree"
+        );
+
+        // Byte-identical content IS the newest shared version: reconcile
+        // advances the stale base.
+        a.reconcile_bases(&hb);
+        let (ha2, _hb2) = (a.notes(), b.notes());
+        assert_eq!(
+            ha2.iter().find(|x| x.uuid == uuid).unwrap().base_hash,
+            hb.iter().find(|x| x.uuid == uuid).unwrap().base_hash,
+            "the stale base must be healed to the shared content"
+        );
+
+        // With the base verified again, disjoint edits auto-merge as before.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        a.write("n.md", "L1\nl2\nl3\nl4").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let sb = b.write("n.md", "l1\nl2\nl3\nL4").unwrap();
+        let theirs = std::fs::read_to_string(gb.0.join("n.md")).unwrap();
+        assert!(a.apply_update(&sb.to_update(Some(theirs)), "b").unwrap());
+        let merged = std::fs::read_to_string(ga.0.join("n.md")).unwrap();
+        assert!(merged.contains("L1") && merged.contains("L4"), "{merged}");
+        assert!(
+            a.conflicts().is_empty(),
+            "healed base: disjoint edits must auto-merge, not conflict"
+        );
+        let _ = gb;
     }
 
     #[test]
