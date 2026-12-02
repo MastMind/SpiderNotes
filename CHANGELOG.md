@@ -3,6 +3,63 @@
 All notable changes to SpiderNotes are documented here. The format is grouped
 by release; within a release, items are grouped by theme.
 
+## [0.5.5] — Review fixes: pinned yrs, detected writer-id collisions, honest collision odds, vault re-read on a poisoned lock
+
+### yrs is pinned to the exact audited version
+
+`yrs = "=0.21.3"` (was `0.21.1`, i.e. any 0.21.x): the v1 wire-format guard
+(`validate_v1_update`) mirrors the 0.21.3 decoder byte-for-byte, so any
+update of yrs has to re-pass the guard's soundness test
+(`validator_accepts_all_real_text_payloads`) before it is acceptable. The
+pin makes that a build requirement instead of a hope.
+
+### A writer-id collision is now reported instead of silent
+
+The per-open 32-bit writer id (0.5.4) can, by the birthday paradox, match
+another session's id: with ~6,000 sessions accumulated over ~2 years the
+odds that some two sessions in a mesh share an id are ~0.5%. Where the two
+sessions edited the same note, same-`(client, clock)` items resolve to the
+first-integrated one and the other side's edit is dropped without a
+conflict. The 0.5.4 entry understated this by quoting the per-pair 2^-32
+figure instead of the accumulated one (corrected in the 0.5.4 entry).
+
+The id CANNOT be widened inside yrs 0.21.x: the v1 decoder reads client ids
+as 32-bit varints (`read_client`/`read_id`) while the encoder writes the
+full 64-bit value — a wider id would reach every 0.21.x peer (0.5.3 and
+0.5.4 alike) mangled into a garbage 32-bit id, so the 32-bit cap in
+`crdt_client()` is a wire-format requirement, not a choice (pinned by a
+regression test). The real fix — a 64-bit client codec — ships with a yrs
+upgrade (0.28.x reads u64 client ids) and is tracked for a future release:
+it changes the wire format and must be re-audited before mixed-mesh use.
+
+Until then the collision is no longer silent: a peer update that advances
+the state-vector clock of OUR OWN session id is impossible for a
+well-behaved peer (our id is a fresh random draw) and is reported
+(`NoteDoc::apply_remote` returns `RemoteApply { writer_id_collision }`)
+and logged at ERROR level; the adopt path checks the same. The device that
+integrates the other side's items as new always notices; the one case
+state vectors cannot distinguish is two sessions with exactly equal item
+counts under the shared id.
+
+### A poisoned vault lock re-reads the vault from disk
+
+A panic inside a vault lock poisoned the mutex, and the next
+`unwrap_or_else(|e| e.into_inner())` continued working on the possibly
+half-updated in-memory state. The vault lock now recovers by DISCARDING the
+in-memory state and re-reading the vault from disk (the on-disk state is
+always crash-safe and convergent); if the root is gone or the re-open
+fails, the vault is closed rather than trusted — the app surfaces
+"no vault open" and the user re-opens it.
+
+### Known limitation (unchanged): first-sync fsync count on phone storage
+
+The first sync of N notes issues ~18 fsyncs per note (per-operation
+durability of the `.crdt`/markdown/seed/shared writes). The 0.5.4
+benchmark (4.7 s for 3,000 notes) is an SSD number; on phone storage
+(eMMC/UFS) a single fsync is an order of magnitude more expensive. Reducing
+the count (e.g. batching directory fsyncs) trades crash durability (I4) and
+is deferred until measured on a real Android device.
+
 ## [0.5.4] — Sync audit fixes: hostile-input safety, crash-safe merge persistence, verified merge bases, quiet convergence, ~9× faster first sync
 
 ### Identical edits no longer drop one side's history; adopts rotate the writer id
@@ -54,9 +111,13 @@ the state vectors never converge.
   contents).
 - Supersedes the 0.5.3 compatibility note "reused across restarts": a
   0.5.3↔0.5.4 mesh stays safe — the bug was that a copy INHERITED the
-  other lineage's id; a 0.5.4 session's id is always a fresh random draw,
-  so it only collides with a 0.5.3 device's id at the same 2^-32 odds any
-  two random ids already had.
+  other lineage's id; a 0.5.4 session's id is always a fresh random draw.
+  (The per-pair collision odds are 2^-32, but per-open rotation means the
+  MESH accumulates one fresh draw per session, so the relevant figure is
+  the birthday one over ALL sessions — with ~6,000 sessions over ~2 years,
+  ~0.5% that some pair shares an id; a shared id between two sessions that
+  edited the same note can silently drop an edit. Corrected and mitigated
+  in 0.5.5 — see that entry.)
 
 ### Re-edits of already-synced content merge against the last shared version
 

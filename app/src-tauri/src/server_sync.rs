@@ -3,7 +3,7 @@
 //! the merged peer list (mDNS + relay) to the UI and the sync loops.
 
 use crate::commands::{emit_peers, SYNC_PROTOCOL_TIMEOUT};
-use crate::state::{AppState, ServerCfg};
+use crate::state::{AppState, ServerCfg, lock_vault};
 use spidernotes_p2p::agent::{capped_responder, reject_busy};
 use spidernotes_p2p::discovery::PeerInfo;
 use spidernotes_p2p::relay::{RelayStream, RosterPeer};
@@ -178,7 +178,7 @@ fn spawn_server_responder(
             let _ = reject_busy(stream, &st.identity).await;
             return;
         };
-        let Some(mut vault) = st.vault.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
+        let Some(mut vault) = lock_vault(&st.vault, &st.identity).clone() else {
             tracing::warn!("relay session from {devid}, but no vault is open");
             return;
         };
@@ -227,7 +227,7 @@ fn spawn_server_responder(
                 // P1-6: as on the other sync paths — a failed sync may have
                 // left the disk half-updated. Re-scan the kept vault so the
                 // in-memory index matches the disk before the next save/sync.
-                let kept_opt = st.vault.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let kept_opt = lock_vault(&st.vault, &st.identity).clone();
                 if let Some(mut kept) = kept_opt {
                     match kept.scan_and_repair() {
                         Ok(_) => st.put_vault(kept),

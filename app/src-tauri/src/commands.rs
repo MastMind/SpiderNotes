@@ -1,5 +1,5 @@
 use crate::server_sync::restart_server_sync;
-use crate::state::{persist_peers, AppState, MDNS_REFRESH_SECS, PUSH_DEBOUNCE_MS};
+use crate::state::{AppState, MDNS_REFRESH_SECS, PUSH_DEBOUNCE_MS, lock_vault, persist_peers};
 use base64::Engine;
 use spidernotes_core::{AssetReport, Note, NoteSummary, Vault};
 use spidernotes_p2p::agent::{
@@ -160,7 +160,7 @@ async fn sync_vault_with_peers(
         loop {
             attempt += 1;
             let _gate = st.sync_gate.lock().await;
-            let Some(mut v) = vault.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
+            let Some(mut v) = lock_vault(vault, &st.identity).clone() else {
                 tracing::warn!("sync: no vault is open");
                 break;
             };
@@ -253,7 +253,7 @@ async fn sync_vault_with_peers(
                     // locks the same mutex (an if-let scrutinee guard stays
                     // alive through the body -> re-entrant std Mutex lock =
                     // self-deadlock that orphans the lock forever).
-                    let kept_opt = st.vault.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    let kept_opt = lock_vault(&st.vault, &st.identity).clone();
                     if let Some(mut kept) = kept_opt {
                         match kept.scan_and_repair() {
                             Ok(_) => st.put_vault(kept),
@@ -355,7 +355,7 @@ fn schedule_push(app: AppHandle, st: AppState) {
             // read): any change with seq <= `before` is guaranteed to be
             // inside the cloned vault.
             let before = st.change_seq.load(Ordering::SeqCst);
-            if st.vault.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
+            if lock_vault(&st.vault, &st.identity).is_none() {
                 st.push_pending.store(false, Ordering::SeqCst);
                 return;
             }
@@ -736,7 +736,7 @@ pub fn default_vault_path(app: AppHandle) -> String {
 pub fn vault_status(app: AppHandle) -> Result<Option<OpenResult>, String> {
     let st = (*app.state::<AppState>()).clone();
     {
-        let guard = st.vault.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = lock_vault(&st.vault, &st.identity);
         let Some(v) = guard.as_ref() else {
             return Ok(None);
         };
@@ -1596,7 +1596,7 @@ pub async fn sync_with(app: AppHandle, peer: PeerInfo) -> Result<P2pSyncReport, 
                 // P1-6: a failed sync may have left the disk half-updated.
                 // Re-scan the kept vault so the in-memory index matches the
                 // disk before surfacing the error to the UI.
-                let kept_opt = st.vault.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let kept_opt = lock_vault(&st.vault, &st.identity).clone();
                 if let Some(mut kept) = kept_opt {
                     match kept.scan_and_repair() {
                         Ok(_) => st.put_vault(kept),

@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use spidernotes_core::{DeviceIdentity, PeerNames, TrustStore, Vault};
 use spidernotes_p2p::discovery::PeerInfo;
 use spidernotes_p2p::server_client::ServerHandle;
@@ -182,11 +182,58 @@ impl AppState {
     }
 
     pub fn take_vault(&self) -> Option<Vault> {
-        self.vault.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        lock_vault(&self.vault, &self.identity).clone()
     }
 
     pub fn put_vault(&self, vault: Vault) {
-        *self.vault.lock().unwrap_or_else(|e| e.into_inner()) = Some(vault);
+        *lock_vault(&self.vault, &self.identity) = Some(vault);
+    }
+}
+
+/// Lock the vault mutex. A poisoned lock means a previous holder PANICKED
+/// under it, so the in-memory vault may be half-updated: it is discarded
+/// and the vault is RE-READ FROM DISK instead (the on-disk state is always
+/// crash-safe and convergent; the poisoned memory is not trusted). If the
+/// root is gone or the re-open fails, the vault is left CLOSED (None)
+/// rather than continued on a corrupt state — the commands then surface
+/// "no vault open" and the user re-opens it.
+pub fn lock_vault<'a>(
+    vault: &'a Mutex<Option<Vault>>,
+    identity: &'a DeviceIdentity,
+) -> MutexGuard<'a, Option<Vault>> {
+    match vault.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => {
+            let mut guard = poisoned.into_inner();
+            let root = guard
+                .as_ref()
+                .map(|v| v.root().to_path_buf())
+                .filter(|r| r.is_dir());
+            *guard = None;
+            if let Some(root) = root {
+                match Vault::open(root, identity.clone()) {
+                    Ok(v) => {
+                        tracing::error!(
+                            "vault lock poisoned (a panic ran while holding it): \
+                             in-memory state discarded, vault re-read from disk"
+                        );
+                        *guard = Some(v);
+                    }
+                    Err(e) => {
+                        tracing::error!(
+                            "vault lock poisoned and the re-read from disk failed: \
+                             {e}; the vault is now closed"
+                        );
+                    }
+                }
+            } else {
+                tracing::error!(
+                    "vault lock poisoned and the vault cannot be re-read (root \
+                     missing or unknown); the vault is now closed"
+                );
+            }
+            guard
+        }
     }
 }
 

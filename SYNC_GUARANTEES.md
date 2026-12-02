@@ -34,8 +34,24 @@ conflict).
   shared content, so a writer's clock only moves forward (0.5.4).
 - Consequence: a note's history accumulates one client per editing session
   and per adopt that touched it (bounded by actual edits — a client appears
-  in the state vector only once it has ops). The 32-bit bound is a hard
-  yrs-0.21 limit.
+  in the state vector only once it has ops).
+- The 32-bit bound is a WIRE-FORMAT limit, not the type's (`ClientID` is
+  u64): the yrs 0.21.x v1 decoder reads client ids as 32-bit varints while
+  the encoder writes the full 64-bit value, so a wider id reaches every
+  0.21.x peer (0.5.3 and 0.5.4 alike) mangled into a garbage 32-bit id —
+  widening needs a yrs upgrade to a 64-bit client codec (0.28.x reads u64),
+  a wire-format change that must be re-audited before mixed-mesh use
+  (0.5.5, regression-tested).
+- Because the id rotates per session, the realistic risk is the BIRTHDAY
+  one over ALL sessions of the mesh, not the per-pair 2^-32: with ~6,000
+  sessions over ~2 years the odds that some pair shares an id are ~0.5%,
+  and a shared id between two sessions that edited the same note can
+  silently drop an edit (0.5.5).
+- A collision is no longer fully silent: a peer update that advances the
+  state-vector clock of OUR OWN session id (impossible for a well-behaved
+  peer) is reported (`RemoteApply.writer_id_collision`) and logged at ERROR
+  level, on the apply path and the adopt path; the device that integrates
+  the other side's items as new always notices (0.5.5).
 
 ## G2 — Verified merge bases (I1, I2)
 
@@ -119,6 +135,10 @@ device:
   corrupt seed means "no verified base" — the note falls back to the
   legacy path or a conflict, never a fake clean merge with a duplicated
   tail (0.5.4).
+- A poisoned vault lock (a panic ran under it) is recovered by DISCARDING
+  the possibly half-updated in-memory state and re-reading the vault from
+  disk, never by continuing on the poisoned memory; if the root is gone or
+  the re-open fails, the vault is closed rather than trusted (0.5.5).
 - The sync manifest is an in-memory cache flushed at most every 128
   mutations, at session end and on vault drop. Losing a flush to a crash
   can only make the cached state vectors stale or missing: peers
@@ -153,7 +173,8 @@ aborts, panics down or wedges the process.
   `Vec::with_capacity` sized by attacker varints, a 15-byte abort) — is
   rejected before decode. The guard mirrors the yrs 0.21.3 decoder
   byte-for-byte, is bounded, and must never reject a real text payload
-  (regression-tested) (0.5.4).
+  (regression-tested) (0.5.4). yrs is pinned to `=0.21.3` so the mirror
+  cannot silently drift on a minor update (0.5.5).
 - Decode+integrate runs under `catch_unwind`: a decoder/integrator panic
   is an Err like any other decode failure (0.5.4).
 - The Tauri layer recovers poisoned mutex guards instead of unwrapping:

@@ -233,6 +233,22 @@ impl<'a> V1Cursor<'a> {
     }
 }
 
+/// Outcome of applying a remote update set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RemoteApply {
+    /// The update carried items under OUR session's writer id that we did
+    /// not hold before. A well-behaved peer cannot send that: our id is a
+    /// fresh random draw of this session, so the only source is another
+    /// session that drew the SAME 32-bit id (a birthday collision —
+    /// SYNC_GUARANTEES G1). Where both sessions edited the same note, the
+    /// same `(client, clock)` items resolve to the first-integrated one and
+    /// the other side's edit is dropped silently. The device that
+    /// integrates the other side's items as new always notices; the one
+    /// undetectable case is two sessions with EXACTLY equal item counts
+    /// under the shared id, which state vectors cannot distinguish.
+    pub writer_id_collision: bool,
+}
+
 /// One note's content as a causal document. The doc tracks the EXACT file
 /// bytes (frontmatter included — it is user content too).
 pub struct NoteDoc {
@@ -281,6 +297,21 @@ impl NoteDoc {
     pub fn adopt_state(path: &Path, client_id: u64, state: &[u8]) -> Result<Self> {
         let d = Doc::with_client_id(client_id);
         decode_and_integrate(&d, state).with_context(|| "adopt peer CRDT state")?;
+        let clock;
+        {
+            let txn = d.transact();
+            clock = txn.state_vector().get(&client_id);
+        }
+        if clock > 0 {
+            // a freshly drawn client id cannot appear in the peer's state
+            // unless another session drew the SAME id (birthday collision)
+            tracing::error!(
+                "CRDT writer-id collision at adopt: the adopted peer state already \
+                 holds items under our freshly drawn client id {client_id} (clock \
+                 {clock}) — two independent sessions drew the same random 32-bit id, \
+                 edits on shared notes may have been lost"
+            );
+        }
         let d = Self {
             doc: d,
             path: path.to_path_buf(),
@@ -350,12 +381,42 @@ impl NoteDoc {
 
     /// Apply a remote update set (delta or full state). Idempotent:
     /// re-delivering updates we already have is a no-op.
-    pub fn apply_remote(&mut self, bytes: &[u8]) -> Result<()> {
+    ///
+    /// Reports a writer-id collision (`RemoteApply::writer_id_collision`):
+    /// the update advanced the state-vector clock of OUR OWN session client
+    /// id, i.e. a peer sent items under an id a well-behaved peer cannot
+    /// hold — only another session that drew the same random 32-bit id can
+    /// (SYNC_GUARANTEES G1). Also logged at ERROR level.
+    pub fn apply_remote(&mut self, bytes: &[u8]) -> Result<RemoteApply> {
         if bytes.is_empty() {
-            return Ok(());
+            return Ok(RemoteApply {
+                writer_id_collision: false,
+            });
+        }
+        let me = self.doc.client_id();
+        let pre;
+        {
+            let txn = self.doc.transact();
+            pre = txn.state_vector().get(&me);
         }
         decode_and_integrate(&self.doc, bytes).context("apply remote CRDT update")?;
-        Ok(())
+        let mut writer_id_collision = false;
+        {
+            let txn = self.doc.transact();
+            let post = txn.state_vector().get(&me);
+            if post > pre {
+                writer_id_collision = true;
+                tracing::error!(
+                    "CRDT writer-id collision: a peer sent items under OUR client id \
+                     {me} (clock {pre} -> {post}) — two independent sessions drew the \
+                     same random 32-bit id, edits on notes both sessions touched may \
+                     have been lost"
+                );
+            }
+        }
+        Ok(RemoteApply {
+            writer_id_collision,
+        })
     }
 
     /// Apply a local edit: diff `old` -> `new` into line-granularity causal
@@ -863,6 +924,83 @@ mod tests {
         m.save(&root).unwrap();
         assert_eq!(state_vector_cached(&root, &u, &path), sv);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn peer_items_under_our_own_client_id_are_reported() {
+        // Two independent sessions that drew the SAME random 32-bit client
+        // id (a birthday collision): the peer's items under our id must be
+        // reported, not integrated silently.
+        let dir_a = std::env::temp_dir().join(format!("sn-crdt-ca-{}", Uuid::new_v4()));
+        let dir_b = std::env::temp_dir().join(format!("sn-crdt-cb-{}", Uuid::new_v4()));
+        for d in [&dir_a, &dir_b] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let shared: u64 = 0x1234_5678; // the colliding id
+        let mut a = NoteDoc::bootstrap(&dir_a.join("n.crdt"), shared, "a0").unwrap();
+        let mut b = NoteDoc::bootstrap(&dir_b.join("n.crdt"), shared, "b0").unwrap();
+        a.apply_edit("a0", "a0\na1").unwrap();
+        b.apply_edit("b0", "b0\nb1\nb2").unwrap();
+        // B is ahead under the shared id: A (the side that integrates the
+        // other's items as new) must notice.
+        let r = a.apply_remote(&b.encode_for(&a.state_vector_pairs())).unwrap();
+        assert!(r.writer_id_collision, "items under our own client id must be reported");
+        // the second delivery is empty (A now holds B's clocks) — no re-flag
+        let r = a.apply_remote(&b.encode_for(&a.state_vector_pairs())).unwrap();
+        assert!(!r.writer_id_collision);
+        for d in [&dir_a, &dir_b] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
+    #[test]
+    fn peer_items_under_foreign_client_ids_are_not_flagged() {
+        let dir_a = std::env::temp_dir().join(format!("sn-crdt-fa-{}", Uuid::new_v4()));
+        let dir_b = std::env::temp_dir().join(format!("sn-crdt-fb-{}", Uuid::new_v4()));
+        for d in [&dir_a, &dir_b] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let mut a = NoteDoc::bootstrap(&dir_a.join("n.crdt"), 0xAAAA, "a0").unwrap();
+        a.apply_edit("a0", "a0\na1").unwrap();
+        // B adopts A (the normal mesh path) and edits under its OWN client
+        let mut b = NoteDoc::adopt_state(&dir_b.join("n.crdt"), 0xBBBB, &a.full_state()).unwrap();
+        b.apply_edit("a0\na1", "a0\nb1").unwrap();
+        let r = a.apply_remote(&b.encode_for(&a.state_vector_pairs())).unwrap();
+        assert!(!r.writer_id_collision, "a peer's own edits are not a collision");
+        // a peer echoing OUR items back (its full state contains our
+        // client's clocks) must not flag either: our clocks are not new
+        let r = a.apply_remote(&b.full_state()).unwrap();
+        assert!(!r.writer_id_collision, "our own items echoed by a peer are not a collision");
+        for d in [&dir_a, &dir_b] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
+    #[test]
+    fn client_ids_wider_than_32_bits_are_not_wire_safe_on_yrs_021() {
+        // Why the writer id is capped at 32 bits: yrs 0.21.x ENCODES client
+        // ids as full 64-bit varints but DECODES them as u32 varints
+        // (read_client / read_id), so a wider id reaches every 0.21.x peer
+        // (0.5.3 and 0.5.4 alike) mangled into a garbage 32-bit id. The cap
+        // in `Vault::crdt_client` is a wire-format requirement, not a
+        // choice; widening needs a yrs upgrade to a 64-bit client codec.
+        let wide: u64 = (1u64 << 35) | 0x1234_5678;
+        let mut doc = Doc::with_client_id(wide);
+        {
+            let text = doc.get_or_insert_text(TEXT_KEY);
+            text.push(&mut doc.transact_mut(), "x");
+        }
+        let bytes = {
+            let txn = doc.transact();
+            txn.encode_state_as_update_v1(&StateVector::default())
+        };
+        let mut other = Doc::with_client_id(7);
+        decode_and_integrate(&other, &bytes).unwrap();
+        let sv = other.transact().state_vector();
+        assert!(
+            !sv.contains_client(&wide),
+            "a >32-bit client id must not survive the yrs 0.21 wire"
+        );
     }
 }
 
