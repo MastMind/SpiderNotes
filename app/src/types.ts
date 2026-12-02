@@ -76,6 +76,12 @@ export interface OpenResult {
    * WebKit's media pipeline cannot play large files from asset:/blob:.
    */
   media_port: number;
+  /**
+   * live notes whose files are missing in a MASS disappearance
+   * (> 5 and > 20%): no tombstones were created — confirm with
+   * confirmMissingNotes. 0 otherwise.
+   */
+  mass_disappeared?: number;
 }
 
 export interface DeviceInfo {

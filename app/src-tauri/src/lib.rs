@@ -121,6 +121,7 @@ pub fn run() {
             commands::all_tags,
             commands::notes_with_tag,
             commands::rescan,
+            commands::confirm_missing_notes,
             commands::device_info,
             commands::set_device_name,
             commands::list_peers,

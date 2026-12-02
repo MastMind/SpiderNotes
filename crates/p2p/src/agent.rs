@@ -199,6 +199,12 @@ fn warn_clock_skew(peer: &str, remote: &spidernotes_core::Hlc) {
     }
 }
 
+/// The 16-char short device id used as HLC tiebreak and shared-record key
+/// (first 16 chars of the full id — DeviceIdentity::short_id).
+fn short_device_id(device: &str) -> String {
+    device.get(..16).unwrap_or(device).to_string()
+}
+
 pub async fn sync_initiator<S>(
     stream: S,
     identity: &DeviceIdentity,
@@ -226,14 +232,16 @@ where
         .encode(),
     )
     .await?;
-    let (peer_assets, peer_crdt) = match Msg::decode(&ss.recv_frame().await?)? {
-        Msg::HelloAck { name, hlc, assets, crdt, .. } => {
+    let (peer_assets, peer_crdt, peer_device) = match Msg::decode(&ss.recv_frame().await?)? {
+        Msg::HelloAck { device, name, hlc, assets, crdt } => {
             warn_clock_skew(&name, &hlc);
             report.peer_name = name;
-            (assets, crdt)
+            (assets, crdt, device)
         }
         other => anyhow::bail!("expected HelloAck, got {other:?}"),
     };
+    // shared-record key: the peer's 16-char short id (HLC.device)
+    let peer_short = short_device_id(&peer_device);
 
     let my_summaries = vault.notes();
     ss.send_frame(
@@ -284,8 +292,9 @@ where
     let diverged = vault.diverged_from_base(&their_summaries);
     // asset_delta only when the peer can receive media: to an older peer
     // re-sending a note for missing files would change nothing
+    let my_crdt_states = vault.crdt_states();
     let crdt_delta = if peer_crdt {
-        crate::protocol::crdt_delta(&vault.crdt_states(), &peer_states.iter().map(|(u, s)| (*u, s.sv.clone())).collect::<Vec<_>>())
+        crate::protocol::crdt_delta(&my_crdt_states, &peer_states.iter().map(|(u, s)| (*u, s.sv.clone())).collect::<Vec<_>>())
     } else {
         Vec::new()
     };
@@ -334,6 +343,24 @@ where
             if peer_will_adopt(s, their_summaries.iter().find(|t| t.uuid == s.uuid), &diverged) {
                 vault.set_base(&s.uuid, c)?;
             }
+            // 0.5.4: the peer's advertised state vector is a STRICT
+            // subset of ours — the peer will adopt our full state this
+            // session, so (our content, our SV) is the verified convergence
+            // point to merge the NEXT exchange against (a sender-only
+            // device otherwise has no shared record and falls back to the
+            // stale seed, turning a clean disjoint merge into a conflict).
+            if peer_crdt {
+                if let (Some(their), Some((_, my_sv))) = (
+                    peer_states.get(&s.uuid),
+                    my_crdt_states.iter().find(|(u, _)| *u == s.uuid),
+                ) {
+                    if spidernotes_core::crdt::sv_subset(&their.sv, my_sv)
+                        && !spidernotes_core::crdt::sv_subset(my_sv, &their.sv)
+                    {
+                        vault.record_outgoing_shared(&s.uuid, &peer_short, c, my_sv);
+                    }
+                }
+            }
         }
         let mut update = s.to_update(content);
         // a "keep ours" resolution travels until the peer adopts it
@@ -371,6 +398,9 @@ where
             other => anyhow::bail!("unexpected {other:?}"),
         }
     }
+    // flush the batched manifest at session end (a long session
+    // already flushes every MANIFEST_FLUSH_EVERY mutations)
+    vault.flush_manifest();
     Ok(report)
 }
 
@@ -388,7 +418,7 @@ where
     let mut ss = SecureStream::accept(stream, identity).await?;
     let mut report = SyncReport::default();
 
-    let (peer_assets, peer_crdt) = match Msg::decode(&ss.recv_frame().await?)? {
+    let (peer_assets, peer_crdt, peer_device) = match Msg::decode(&ss.recv_frame().await?)? {
         Msg::Hello { device, name, hlc, assets, crdt } => {
             warn_clock_skew(&name, &hlc);
             if !trust.is_trusted(&device) {
@@ -397,10 +427,12 @@ where
                 anyhow::bail!("rejected untrusted device {device}");
             }
             report.peer_name = name;
-            (assets, crdt)
+            (assets, crdt, device)
         }
         other => anyhow::bail!("expected Hello, got {other:?}"),
     };
+    // shared-record key: the peer's 16-char short id (HLC.device)
+    let peer_short = short_device_id(&peer_device);
     ss.send_frame(
         &Msg::HelloAck {
             device: identity.id.clone(),
@@ -454,8 +486,9 @@ where
     // stream my delta (same rules as in sync_initiator: LWW winners plus
     // diverged versions, so conflicts are recorded on both sides)
     let diverged = vault.diverged_from_base(&their_summaries);
+    let my_crdt_states = vault.crdt_states();
     let crdt_delta = if peer_crdt {
-        crate::protocol::crdt_delta(&vault.crdt_states(), &peer_states.iter().map(|(u, s)| (*u, s.sv.clone())).collect::<Vec<_>>())
+        crate::protocol::crdt_delta(&my_crdt_states, &peer_states.iter().map(|(u, s)| (*u, s.sv.clone())).collect::<Vec<_>>())
     } else {
         Vec::new()
     };
@@ -500,6 +533,24 @@ where
             if peer_will_adopt(s, their_summaries.iter().find(|t| t.uuid == s.uuid), &diverged) {
                 vault.set_base(&s.uuid, c)?;
             }
+            // 0.5.4: the peer's advertised state vector is a STRICT
+            // subset of ours — the peer will adopt our full state this
+            // session, so (our content, our SV) is the verified convergence
+            // point to merge the NEXT exchange against (a sender-only
+            // device otherwise has no shared record and falls back to the
+            // stale seed, turning a clean disjoint merge into a conflict).
+            if peer_crdt {
+                if let (Some(their), Some((_, my_sv))) = (
+                    peer_states.get(&s.uuid),
+                    my_crdt_states.iter().find(|(u, _)| *u == s.uuid),
+                ) {
+                    if spidernotes_core::crdt::sv_subset(&their.sv, my_sv)
+                        && !spidernotes_core::crdt::sv_subset(my_sv, &their.sv)
+                    {
+                        vault.record_outgoing_shared(&s.uuid, &peer_short, c, my_sv);
+                    }
+                }
+            }
         }
         let mut update = s.to_update(content);
         // a "keep ours" resolution travels until the peer adopts it
@@ -536,6 +587,9 @@ where
             other => anyhow::bail!("unexpected {other:?}"),
         }
     }
+    // flush the batched manifest at session end (a long session
+    // already flushes every MANIFEST_FLUSH_EVERY mutations)
+    vault.flush_manifest();
     Ok(report)
 }
 
@@ -1582,5 +1636,397 @@ mod tests {
         assert_eq!(got_b, final_a, "one sync must replay every offline edit");
         assert_eq!(final_a, "e0\ne1\ne2\ne3\ne4\ne5");
         assert!(b.conflicts().is_empty());
+    }
+
+    #[tokio::test]
+    async fn copied_vault_gets_a_distinct_crdt_writer_id() {
+        // a directory copy of the vault (another device, VM clone, or a
+        // backup restore) must not keep the original writer's CRDT client
+        // id: the same (client, clock) emitted by two lineages is a yrs
+        // collision — edits are silently dropped and the state vectors never
+        // converge (I5: one writer identity per device).
+        let (env_a, mut a) = Env::new("cp-a");
+        a.write("shared.md", "l1\nl2\nl3\nl4").unwrap();
+
+        // Copy the whole vault (files + .spidernotes) to a fresh root and
+        // open it under a different device identity (another machine).
+        let dir_b = std::env::temp_dir()
+            .join(format!("spidernotes-p2p-cp-b-{}", Uuid::new_v4()));
+        copy_dir(&env_a.dir, &dir_b);
+        let dev_b = DeviceIdentity::generate("cp-b").unwrap();
+        let mut b = Vault::open(&dir_b, dev_b).unwrap();
+
+        // I5: the two lineages must hold DISTINCT writer identities ...
+        let ca = a.index().crdt_client.unwrap();
+        let cb = b.index().crdt_client.unwrap();
+        assert_ne!(
+            ca, cb,
+            "the copied vault must not reuse the original CRDT writer id"
+        );
+
+        // ... and disjoint edits on both lineages still converge (I1/I2).
+        a.write("shared.md", "l1\nA two\nl3\nl4").unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        b.write("shared.md", "l1\nl2\nl3\nB four").unwrap();
+
+        sync_pair(&mut a, &mut b).await;
+        sync_pair(&mut a, &mut b).await;
+
+        for v in [&a, &b] {
+            assert!(v.conflicts().is_empty(), "disjoint edits must not conflict");
+        }
+        let full_a = std::fs::read_to_string(env_a.dir.join("shared.md")).unwrap();
+        let full_b = std::fs::read_to_string(dir_b.join("shared.md")).unwrap();
+        assert_eq!(full_a, full_b, "both lineages must converge to the same bytes");
+        assert_eq!(
+            body_of(&full_a),
+            "l1\nA two\nl3\nB four",
+            "both edits must survive the merge"
+        );
+        std::fs::remove_dir_all(&dir_b).unwrap();
+    }
+
+    /// Recursive directory copy (the test stands in for "vault copied to
+    /// another machine / restored from backup").
+    fn copy_dir(src: &std::path::Path, dst: &std::path::Path) {
+        std::fs::create_dir_all(dst).unwrap();
+        for e in std::fs::read_dir(src).unwrap() {
+            let e = e.unwrap();
+            let target = dst.join(e.file_name());
+            if e.path().is_dir() {
+                copy_dir(&e.path(), &target);
+            } else {
+                std::fs::copy(&e.path(), &target).unwrap();
+            }
+        }
+    }
+
+    /// The clock of `client` in the note's CRDT state vector (0 when the
+    /// client is absent from the history).
+    fn sv_clock_of(v: &Vault, uuid: &Uuid, client: u64) -> u32 {
+        v.crdt_states()
+            .into_iter()
+            .find(|(u, _)| *u == *uuid)
+            .and_then(|(_, sv)| sv.iter().find(|(c, _)| *c == client).map(|(_, k)| *k))
+            .unwrap_or(0)
+    }
+
+    #[tokio::test]
+    async fn identical_content_exchange_keeps_local_ops() {
+        // A and B make the SAME edit offline and sync. The
+        // identical-content branch must not replace the doc with the peer's
+        // state: a full adopt drops our ops and restarts our client's clock
+        // under clocks the peer already holds with OTHER content — the next
+        // edit collides on (client, clock) and is silently dropped (I2).
+        let (env_a, mut a) = Env::new("f1-a");
+        let (env_b, mut b) = Env::new("f1-b");
+        let shared = a.write("shared.md", "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8").unwrap();
+        sync_pair(&mut a, &mut b).await;
+
+        // both sides make the SAME five-line edit offline
+        a.write("shared.md", "L1\nL2\nL3\nL4\nL5\nl6\nl7\nl8").unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        b.write("shared.md", "L1\nL2\nL3\nL4\nL5\nl6\nl7\nl8").unwrap();
+        let ca = a.index().crdt_client.unwrap();
+        let cb = b.index().crdt_client.unwrap();
+        let sv_a_before = sv_clock_of(&a, &shared.uuid, ca);
+        let sv_b_before = sv_clock_of(&b, &shared.uuid, cb);
+        assert!(sv_a_before > 0 && sv_b_before > 0, "precondition: both sides have local ops");
+
+        // the identical-content exchange
+        sync_pair(&mut a, &mut b).await;
+
+        // after the exchange, SV[our client] must not have shrunk: our ops
+        // are still in the history (a replacement drops them and restarts
+        // the clock the peer occupies)
+        assert!(
+            sv_clock_of(&a, &shared.uuid, ca) >= sv_a_before,
+            "A's own ops must survive the identical-content exchange (SV[our client] shrunk: {} -> {})",
+            sv_a_before,
+            sv_clock_of(&a, &shared.uuid, ca)
+        );
+        assert!(
+            sv_clock_of(&b, &shared.uuid, cb) >= sv_b_before,
+            "B's own ops must survive the identical-content exchange (SV[our client] shrunk: {} -> {})",
+            sv_b_before,
+            sv_clock_of(&b, &shared.uuid, cb)
+        );
+
+        // A edits again: the new edit must reach B (not collide on a clock
+        // B already holds with other content)
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        a.write("shared.md", "L1\nL2\nL3\nL4\nL5\nl6\nl7\nl8\nl9").unwrap();
+        sync_pair(&mut a, &mut b).await;
+
+        let full_a = std::fs::read_to_string(env_a.dir.join("shared.md")).unwrap();
+        let full_b = std::fs::read_to_string(env_b.dir.join("shared.md")).unwrap();
+        assert_eq!(full_a, full_b, "both lineages must converge to the same bytes");
+        assert!(
+            full_b.contains("l9"),
+            "A's second edit must reach B (silently dropped on a (client, clock) collision?): {full_b}"
+        );
+        assert!(a.conflicts().is_empty() && b.conflicts().is_empty());
+    }
+
+    #[tokio::test]
+    async fn reedit_of_an_already_synced_line_merges_cleanly() {
+        // A creates the note, syncs to B, edits line 3, syncs. Then A
+        // edits line 3 AGAIN while B edits line 9 offline. The nearest
+        // common version is A's first line-3 edit, which B already holds —
+        // the merge base on BOTH sides must be that version, not the stale
+        // bootstrap seed (the seed shadows the last-shared record and turns
+        // a clean disjoint merge into a conflict).
+        let (env_a, mut a) = Env::new("f5-a");
+        let (env_b, mut b) = Env::new("f5-b");
+        a.write("shared.md", "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10")
+            .unwrap();
+        sync_pair(&mut a, &mut b).await;
+        a.write("shared.md", "l1\nl2\nA3a\nl4\nl5\nl6\nl7\nl8\nl9\nl10")
+            .unwrap();
+        sync_pair(&mut a, &mut b).await;
+        // precondition: both sides now hold A3a
+        for env in [&env_a, &env_b] {
+            let c = std::fs::read_to_string(env.dir.join("shared.md")).unwrap();
+            assert!(c.contains("A3a"), "precondition: A3a on both sides: {c}");
+        }
+
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        a.write("shared.md", "l1\nl2\nA3b\nl4\nl5\nl6\nl7\nl8\nl9\nl10")
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        b.write("shared.md", "l1\nl2\nA3a\nl4\nl5\nl6\nl7\nl8\nB9\nl10")
+            .unwrap();
+        sync_pair(&mut a, &mut b).await;
+        sync_pair(&mut a, &mut b).await;
+
+        for v in [&a, &b] {
+            assert!(
+                v.conflicts().is_empty(),
+                "the stale seed must not turn a clean merge into a conflict"
+            );
+        }
+        let full_a = std::fs::read_to_string(env_a.dir.join("shared.md")).unwrap();
+        let full_b = std::fs::read_to_string(env_b.dir.join("shared.md")).unwrap();
+        assert_eq!(full_a, full_b, "both sides must converge to the same bytes");
+        assert_eq!(
+            body_of(&full_a),
+            "l1\nl2\nA3b\nl4\nl5\nl6\nl7\nl8\nB9\nl10",
+            "A's re-edit and B's disjoint edit must both survive"
+        );
+    }
+
+    #[tokio::test]
+    async fn interrupted_session_then_more_edits_keeps_local_edits() {
+        // A merges B's edit and records the merge result as "shared
+        // with B", but the session dies before B applies A's side. A edits
+        // further; B's STALE version (without A's lines) arrives. A's
+        // edits must survive: the stale record's state vector is not a
+        // subset of B's (B never integrated A's items), so it must not be
+        // used as a base, and the merge result must be the CRDT union,
+        // never forced side-local text.
+        let (env_a, mut a) = Env::new("f2i-a");
+        let (env_b, mut b) = Env::new("f2i-b");
+        a.write("shared.md", "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10")
+            .unwrap();
+        sync_pair(&mut a, &mut b).await;
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        a.write("shared.md", "l1\nl2\nA3\nl4\nl5\nl6\nl7\nl8\nl9\nl10")
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        b.write("shared.md", "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nB9\nl10")
+            .unwrap();
+
+        // Interrupted session: A applies B's update, B never applies A's.
+        let note = b.notes().into_iter().find(|s| s.path == "shared.md").unwrap();
+        let content = b.read(&note.uuid).unwrap().content;
+        let mut update = note.to_update(Some(content));
+        update.crdt = b.crdt_full_state(&note.uuid);
+        let peer = b.crdt_state_frame().into_iter().find(|n| n.uuid == note.uuid);
+        a.apply_update_peer(&update, "B", peer.as_ref()).unwrap();
+
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        a.write("shared.md", "l1\nl2\nA3\nl4\nA5\nl6\nl7\nl8\nB9\nl10")
+            .unwrap();
+        sync_pair(&mut a, &mut b).await;
+        sync_pair(&mut a, &mut b).await;
+
+        for (env, tag) in [(&env_a, "A"), (&env_b, "B")] {
+            let c = std::fs::read_to_string(env.dir.join("shared.md")).unwrap();
+            assert!(
+                c.contains("A3"),
+                "{tag}: A's pre-interrupt edit was rolled back: {c}"
+            );
+            assert!(
+                c.contains("A5"),
+                "{tag}: A's post-interrupt edit was rolled back: {c}"
+            );
+            assert!(c.contains("B9"), "{tag}: B's edit must survive too: {c}");
+        }
+        assert!(a.conflicts().is_empty() && b.conflicts().is_empty());
+        let full_a = std::fs::read_to_string(env_a.dir.join("shared.md")).unwrap();
+        let full_b = std::fs::read_to_string(env_b.dir.join("shared.md")).unwrap();
+        assert_eq!(full_a, full_b, "both sides must converge to the same bytes");
+    }
+
+    #[tokio::test]
+    async fn concurrent_inserts_at_the_same_position_converge() {
+        // both sides insert a line at the SAME position offline. The
+        // three-way merge is Ok (same-position inserts do not conflict),
+        // but each side orders ITS insert first — forcing each side's
+        // three-way text into the CRDT made the files diverge and the CRDT
+        // doc drift from its own file. The content result must be the CRDT
+        // union (computed identically on every device).
+        let (env_a, mut a) = Env::new("f2p-a");
+        let (env_b, mut b) = Env::new("f2p-b");
+        a.write("shared.md", "l1\nl2\nl3\nl4").unwrap();
+        sync_pair(&mut a, &mut b).await;
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        a.write("shared.md", "l1\nl2\nA-line\nl3\nl4").unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        b.write("shared.md", "l1\nl2\nB-line\nl3\nl4").unwrap();
+        sync_pair(&mut a, &mut b).await;
+        sync_pair(&mut a, &mut b).await;
+
+        assert!(a.conflicts().is_empty() && b.conflicts().is_empty());
+        let full_a = std::fs::read_to_string(env_a.dir.join("shared.md")).unwrap();
+        let full_b = std::fs::read_to_string(env_b.dir.join("shared.md")).unwrap();
+        assert_eq!(
+            full_a, full_b,
+            "same-position inserts must converge to identical bytes"
+        );
+        let body = body_of(&full_a);
+        assert!(
+            body.contains("A-line") && body.contains("B-line"),
+            "both inserts must survive: {body}"
+        );
+        // the CRDT doc must read exactly what its file holds (the content
+        // substrate invariant): forcing side-local three-way text broke it
+        for (v, tag) in [(&a, "A"), (&b, "B")] {
+            let note = v.notes().into_iter().find(|s| s.path == "shared.md").unwrap();
+            let state = v.crdt_full_state(&note.uuid).unwrap();
+            let doc = spidernotes_core::crdt::NoteDoc::from_state(1, &state)
+                .unwrap_or_else(|e| panic!("{tag}: cannot decode CRDT state: {e}"));
+            assert_eq!(
+                doc.content(),
+                std::fs::read_to_string(
+                    (if tag == "A" { &env_a } else { &env_b }).dir.join("shared.md")
+                )
+                .unwrap(),
+                "{tag}: the CRDT doc must read exactly what its file holds"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_identical_edits_do_not_double_when_other_edits_differ() {
+        // A makes edit X on line 2 PLUS an extra edit Y on line 5;
+        // B makes the SAME edit X on line 2. The contents differ (A has Y),
+        // so this is the Merged branch, not the identical-content branch —
+        // and the raw CRDT union doubles X (yrs keeps both identical
+        // inserts). The dedup correction must survive the "result = CRDT
+        // union" rule: exactly one X on both sides.
+        let (env_a, mut a) = Env::new("f2d-a");
+        let (env_b, mut b) = Env::new("f2d-b");
+        a.write("shared.md", "l1\nl2\nl3\nl4\nl5\nl6").unwrap();
+        sync_pair(&mut a, &mut b).await;
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        a.write("shared.md", "l1\nX\nl3\nl4\nY\nl6").unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        b.write("shared.md", "l1\nX\nl3\nl4\nl5\nl6").unwrap();
+        sync_pair(&mut a, &mut b).await;
+        sync_pair(&mut a, &mut b).await;
+
+        assert!(a.conflicts().is_empty() && b.conflicts().is_empty());
+        let full_a = std::fs::read_to_string(env_a.dir.join("shared.md")).unwrap();
+        let full_b = std::fs::read_to_string(env_b.dir.join("shared.md")).unwrap();
+        assert_eq!(full_a, full_b, "both sides must converge to the same bytes");
+        let body = body_of(&full_a);
+        let x_count = body.lines().filter(|l| *l == "X").count();
+        assert_eq!(x_count, 1, "the identical edit must not double: {body}");
+        assert!(body.contains("Y"), "A's other edit must survive: {body}");
+    }
+
+    #[tokio::test]
+    async fn forced_adopt_rotates_the_writer_id() {
+        // (second half): a full-replacement adopt (the peer's forced
+        // "keep ours" resolution) drops the adopter's ops; the adopter's
+        // next edit must start under a FRESH client — continuing the old
+        // one reuses clocks a peer may still hold with other content
+        // (I5).
+        let (env_a, mut a) = Env::new("f1r-a");
+        a.write("shared.md", "l1\nl2\nl3").unwrap();
+        let (env_b, mut b) = Env::new("f1r-b");
+        sync_pair(&mut a, &mut b).await;
+
+        // both sides edit the SAME line -> conflict on each side
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        a.write("shared.md", "l1\nA2\nl3").unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        b.write("shared.md", "l1\nB2\nl3").unwrap();
+        sync_pair(&mut a, &mut b).await;
+        assert_eq!(b.conflicts().len(), 1, "precondition: a conflict on B");
+
+        // A resolves "keep ours"; the next sync forces A's state onto B
+        a.resolve_conflict_keep_ours(&a.conflicts()[0].id).unwrap();
+        let client_before = b.index().crdt_client.unwrap();
+        sync_pair(&mut a, &mut b).await;
+        assert!(
+            b.index().crdt_client != Some(client_before),
+            "a full-replacement adopt must rotate the CRDT writer id"
+        );
+        let content_b = std::fs::read_to_string(env_b.dir.join("shared.md")).unwrap();
+        assert!(content_b.contains("A2") && !content_b.contains("B2"), "forced version: {content_b}");
+
+        // B can still edit and converge under the fresh client
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        b.write("shared.md", "l1\nA2\nl3\nB4").unwrap();
+        sync_pair(&mut a, &mut b).await;
+        let full_a = std::fs::read_to_string(env_a.dir.join("shared.md")).unwrap();
+        let full_b = std::fs::read_to_string(env_b.dir.join("shared.md")).unwrap();
+        assert_eq!(full_a, full_b, "post-rotation edits must converge");
+        assert!(full_a.contains("B4") && full_a.contains("A2"), "B's post-rotation edit: {full_a}");
+    }
+
+    #[tokio::test]
+    async fn converged_vaults_stop_exchanging_notes() {
+        // after convergence, repeated syncs must transfer nothing.
+        // The pre-0.5.4 code re-sent the note every round: the Noop branch
+        // did not adopt the peer's HLC, so after concurrent IDENTICAL edits
+        // the side with the newer HLC always saw `m.hlc > t.hlc` (same
+        // content, diverged LWW coordinate) and streamed the note — with
+        // its full CRDT state — on every sync.
+        let (env_a, mut a) = Env::new("f9-a");
+        let (_env_b, mut b) = Env::new("f9-b");
+
+        a.write("n.md", "l1\nl2\nl3\nl4").unwrap();
+        let (ra, _rb, b) = sync_once(&mut a, &mut b).await;
+        assert_eq!(ra.sent, 1, "precondition: A's note reaches B");
+        let mut b = b;
+
+        // both sides edit the same line to the same value: identical
+        // content, different HLCs (the Noop must not leave the coordinate
+        // diverged forever)
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        a.write("n.md", "l1\nl2\nX3\nl4").unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        b.write("n.md", "l1\nl2\nX3\nl4").unwrap();
+
+        // converge
+        let (_ra, _rb, b) = sync_once(&mut a, &mut b).await;
+        let mut b = b;
+        let ca = std::fs::read_to_string(env_a.dir.join("n.md")).unwrap();
+        let cb = std::fs::read_to_string(b.root().join("n.md")).unwrap();
+        assert_eq!(ca, cb, "the note must be converged: A={ca} B={cb}");
+
+        // five more syncs transfer nothing
+        for i in 0..5 {
+            let (ra, rb, updated) = sync_once(&mut a, &mut b).await;
+            assert_eq!(ra.sent, 0, "round {i}: A re-sent notes after convergence");
+            assert_eq!(
+                rb.sent, 0,
+                "round {i}: B re-sent notes after convergence"
+            );
+            b = updated;
+        }
     }
 }

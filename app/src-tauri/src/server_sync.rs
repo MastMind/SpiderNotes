@@ -16,7 +16,7 @@ use tauri::{AppHandle, Emitter};
 use tokio::sync::mpsc;
 
 fn set_status(st: &AppState, s: &str) {
-    *st.server_status.lock().unwrap() = s.to_string();
+    *st.server_status.lock().unwrap_or_else(|e| e.into_inner()) = s.to_string();
 }
 
 fn roster_to_peers(roster: &[RosterPeer]) -> Vec<PeerInfo> {
@@ -34,13 +34,13 @@ fn roster_to_peers(roster: &[RosterPeer]) -> Vec<PeerInfo> {
 }
 
 fn apply_roster(app: &AppHandle, st: &AppState, roster: &[RosterPeer]) {
-    *st.server_peers.lock().unwrap() = roster_to_peers(roster);
+    *st.server_peers.lock().unwrap_or_else(|e| e.into_inner()) = roster_to_peers(roster);
     emit_peers(app, st);
 }
 
 fn clear_server_peers(app: &AppHandle, st: &AppState) {
-    if !st.server_peers.lock().unwrap().is_empty() {
-        *st.server_peers.lock().unwrap() = Vec::new();
+    if !st.server_peers.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+        *st.server_peers.lock().unwrap_or_else(|e| e.into_inner()) = Vec::new();
         emit_peers(app, st);
     }
 }
@@ -48,17 +48,17 @@ fn clear_server_peers(app: &AppHandle, st: &AppState) {
 /// Stop the current relay loop (if any) and start a fresh one for `cfg`
 /// (or shut down when `cfg` is None).
 pub fn restart_server_sync(app: AppHandle, st: &AppState) {
-    if let Some(tx) = st.server_stop.lock().unwrap().take() {
+    if let Some(tx) = st.server_stop.lock().unwrap_or_else(|e| e.into_inner()).take() {
         let _ = tx.send(true);
     }
-    *st.server_handle.lock().unwrap() = None;
+    *st.server_handle.lock().unwrap_or_else(|e| e.into_inner()) = None;
     clear_server_peers(&app, st);
-    let Some(cfg) = st.server_cfg.lock().unwrap().clone() else {
+    let Some(cfg) = st.server_cfg.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
         set_status(st, "server sync is off");
         return;
     };
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
-    *st.server_stop.lock().unwrap() = Some(stop_tx);
+    *st.server_stop.lock().unwrap_or_else(|e| e.into_inner()) = Some(stop_tx);
     set_status(st, &format!("connecting to {}:{} …", cfg.host, cfg.port));
     tauri::async_runtime::spawn(server_loop(app, st.clone(), cfg, stop_rx));
 }
@@ -92,7 +92,7 @@ async fn server_loop(
             Ok((client, roster)) => {
                 backoff = Duration::from_secs(2);
                 let handle = client.handle();
-                *st.server_handle.lock().unwrap() = Some(handle);
+                *st.server_handle.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
                 apply_roster(&app, &st, &roster);
                 set_status(
                     &st,
@@ -142,7 +142,7 @@ async fn server_loop(
                     }
                 }
                 let _ = run_task.await;
-                *st.server_handle.lock().unwrap() = None;
+                *st.server_handle.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 clear_server_peers(&app, &st);
                 set_status(&st, "relay connection lost, reconnecting …");
             }
@@ -178,7 +178,7 @@ fn spawn_server_responder(
             let _ = reject_busy(stream, &st.identity).await;
             return;
         };
-        let Some(mut vault) = st.vault.lock().unwrap().clone() else {
+        let Some(mut vault) = st.vault.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
             tracing::warn!("relay session from {devid}, but no vault is open");
             return;
         };
@@ -227,10 +227,10 @@ fn spawn_server_responder(
                 // P1-6: as on the other sync paths — a failed sync may have
                 // left the disk half-updated. Re-scan the kept vault so the
                 // in-memory index matches the disk before the next save/sync.
-                let kept_opt = st.vault.lock().unwrap().clone();
+                let kept_opt = st.vault.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 if let Some(mut kept) = kept_opt {
                     match kept.scan_and_repair() {
-                        Ok(()) => st.put_vault(kept),
+                        Ok(_) => st.put_vault(kept),
                         Err(se) => tracing::warn!("post-failure rescan: {se}"),
                     }
                 }

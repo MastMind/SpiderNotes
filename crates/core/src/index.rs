@@ -20,11 +20,16 @@ pub struct Index {
     /// Last local clock value, so same-millisecond events stay ordered.
     #[serde(default)]
     pub device_clock: Option<crate::hlc::Hlc>,
-    /// This device's stable CRDT client id (yrs): local edits of ALL notes
-    /// on this device use this identity, across restarts, so the mesh sees
-    /// one writer per device. Random 53-bit value, assigned once.
+    /// CRDT client id of the LAST writer session (yrs): rotated on every
+    /// `Vault::open`, so a copied/cloned/restored vault can never reuse a
+    /// writer id whose (client, clock) space a peer may already hold — the
+    /// same id on two lineages is a yrs collision (items silently dropped).
+    /// `crdt_device` records which device generated it (the pair lets a
+    /// copy/restore be detected and logged).
     #[serde(default)]
     pub crdt_client: Option<u64>,
+    #[serde(default)]
+    pub crdt_device: Option<String>,
 }
 
 impl Index {
@@ -44,6 +49,7 @@ impl Index {
                 notes: Default::default(),
                 device_clock: None,
                 crdt_client: None,
+                crdt_device: None,
             });
         }
         let raw = std::fs::read_to_string(&p)?;
@@ -106,6 +112,7 @@ mod tests {
             notes: Default::default(),
             device_clock: None,
             crdt_client: None,
+            crdt_device: None,
         };
         let u = Uuid::new_v4();
         idx.notes.insert(

@@ -5,8 +5,28 @@ use crate::index::Index;
 use crate::note::{body_hash, rewrite_title, Note, NoteSummary};
 use crate::{DeviceIdentity, NoteUpdate};
 use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
+
+/// mass-disappearance threshold: more than this many missing files AND
+/// more than this percent of the live notes.
+const MASS_GONE_MIN: usize = 5;
+const MASS_GONE_PERCENT: u32 = 20;
+
+/// trash retention: deleted files are kept this long (30 days).
+const TRASH_RETENTION_SECS: u64 = 30 * 24 * 3600;
+
+/// The outcome of `scan_and_repair`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ScanReport {
+    /// Live-indexed notes whose files are missing AND which crossed the
+    /// mass-disappearance threshold (more than 5 and more than 20% of the
+    /// live notes): a whole-vault file loss is not a user deletion, so NO
+    /// tombstones were created for them — the user must confirm with
+    /// `tombstone_missing_notes` (or the files reappear). 0 otherwise.
+    pub mass_disappeared: usize,
+}
 
 /// A SpiderNotes vault: a directory of plain Markdown files + `.spidernotes/` index.
 #[derive(Clone)]
@@ -16,6 +36,46 @@ pub struct Vault {
     device: DeviceIdentity,
     /// Versions a peer sent that could not be auto-merged (kept, never lost).
     conflicts: ConflictStore,
+    /// the CRDT manifest held in memory. Reloading and re-saving the
+    /// full JSON (of ALL notes, 2 fsyncs) on every note is O(N^2) per sync.
+    /// Mutations mark it dirty; it is flushed every MANIFEST_FLUSH_EVERY
+    /// mutations, on `flush_manifest` (the sync agent calls it at session
+    /// end) and on Drop. The manifest is a self-healing cache: a stale or
+    /// lost flush only makes a peer re-send updates that apply
+    /// idempotently (the .crdt files, the intent and the markdown files
+    /// stay per-op durable), never corruption.
+    manifest: crate::crdt::Manifest,
+    /// manifest mutations since the last flush.
+    manifest_dirty: usize,
+    /// test hook: when set, `apply_update_peer` simulates a crash right
+    /// after the CRDT doc was persisted and before the markdown file write
+    /// (the doc-ahead-of-file window the intent journal covers).
+    #[cfg(test)]
+    crdt_fault_after_doc_save: bool,
+}
+
+/// intent journal entry: the CRDT doc was persisted AHEAD of the
+/// markdown file (a merge/adopt result) and the process may have died
+/// before the file write. `content` is the exact file text the doc holds;
+/// `expected_hash` is the hash of the file as it was when the intent was
+/// written. Roll-forward happens only while both sides are exactly where
+/// the crash left them — anything else touching the file in the meantime
+/// means the file is the user's truth again.
+#[derive(Serialize, Deserialize)]
+struct CrdtIntent {
+    expected_hash: String,
+    content: String,
+}
+
+/// flush the in-memory manifest after this many unflushed mutations —
+/// a long sync session must not carry the whole cache in memory forever,
+/// and a crash between flushes degrades safely (see the `manifest` field).
+const MANIFEST_FLUSH_EVERY: usize = 128;
+
+impl Drop for Vault {
+    fn drop(&mut self) {
+        self.flush_manifest();
+    }
 }
 
 impl Vault {
@@ -34,18 +94,74 @@ impl Vault {
                 name: device.name.clone(),
             });
         }
+        // I5: the CRDT writer identity is per SESSION, not per vault file.
+        // A copied / cloned / restored vault reusing a stored id would let
+        // two lineages emit ops under one client, and yrs resolves same
+        // (client, clock) collisions by keeping the first-integrated item —
+        // the other side's edit is silently dropped (divergence without a
+        // conflict). Rotating on every open covers a copy to another
+        // device, a VM clone, a backup restore on THIS device (the
+        // discarded "future" ops may still live on peers under the old id),
+        // and two live copies of one vault (same device id, both editing).
+        if let Some(prev) = index
+            .device
+            .as_ref()
+            .filter(|d| d.id != device.short_id())
+        {
+            tracing::warn!(
+                "vault opened on a different device than its index records \
+                 ({} -> {}): rotating the CRDT writer id",
+                prev.id,
+                device.short_id()
+            );
+        }
+        index.crdt_client = Some(Self::random_crdt_client());
+        index.crdt_device = Some(device.short_id());
         let conflicts = ConflictStore::open(&root)
             .context("cannot load conflict store")?;
+        // the manifest is loaded once and held in memory (batched
+        // flushes instead of a reload+resave per note)
+        let manifest = crate::crdt::Manifest::load(&root);
         let mut v = Self {
             root: root.clone(),
             index,
             device,
             conflicts,
+            manifest,
+            manifest_dirty: 0,
+            #[cfg(test)]
+            crdt_fault_after_doc_save: false,
         };
         v.scan_and_repair()
             .context("vault scan failed")?;
+        // drop trash entries past the retention window
+        let _ = v.prune_trash();
         v.migrate_assets_dir();
         Ok(v)
+    }
+
+    /// persist the in-memory manifest if it has unflushed mutations.
+    /// The sync agent calls it at the end of a session; it also runs
+    /// automatically every MANIFEST_FLUSH_EVERY mutations and on Drop.
+    /// A failed flush keeps the mutations marked dirty (retried next time)
+    /// — the manifest is a cache, so a lost flush degrades, never corrupts.
+    pub fn flush_manifest(&mut self) {
+        if self.manifest_dirty == 0 {
+            return;
+        }
+        if let Err(e) = self.manifest.save(&self.root) {
+            tracing::warn!("cannot flush the CRDT manifest: {e} (will retry)");
+            return;
+        }
+        self.manifest_dirty = 0;
+    }
+
+    /// record a manifest mutation and schedule the batched flush.
+    fn manifest_mutated(&mut self) {
+        self.manifest_dirty += 1;
+        if self.manifest_dirty >= MANIFEST_FLUSH_EVERY {
+            self.flush_manifest();
+        }
     }
 
     /// One-time upgrade: media assets moved from `assets/` into the hidden
@@ -321,6 +437,11 @@ impl Vault {
             .ok_or_else(|| anyhow::anyhow!("unknown note {uuid}"))?
             .clone();
         let abs = self.abs_path(&s.path);
+        // the file lands in the trash (30-day retention) instead of
+        // vanishing — a delete is recoverable for a month.
+        if let Err(e) = self.trash_file(uuid, &abs) {
+            tracing::warn!("cannot trash {} : {e}", abs.display());
+        }
         if abs.exists() {
             std::fs::remove_file(&abs).with_context(|| format!("rm {}", abs.display()))?;
         }
@@ -669,14 +790,24 @@ impl Vault {
                 Some(o) => o,
                 None => self.threeway(u, peer_name, false)?,
             };
+            let is_noop = matches!(outcome, MergeOutcome::Noop);
             let merged = match outcome {
                 MergeOutcome::Merged(m) => Some(m),
                 _ => None,
             };
             if let Some(m) = merged {
                 self.absorb_clock(&u.hlc);
+                // crash window: the doc is persisted (inside crdt_reconcile),
+                // the file is written here
+                self.crash_if_armed()?;
                 self.write_merged(u, &m)?;
                 return Ok(true);
+            }
+            // the content is already shared (Noop) — adopt the newer
+            // HLC for it so the LWW coordinate converges in one exchange
+            // and the note stops being re-sent by the newer side.
+            if is_noop {
+                self.adopt_noop_hlc(u);
             }
             // Otherwise: if we did not know this uuid, remember it as a
             // tombstone (at the received HLC, so it cannot outlive the
@@ -730,6 +861,12 @@ impl Vault {
                 }
             }
             let abs = self.abs_path(&u.path);
+            // the file lands in the trash (30-day retention) ALWAYS —
+            // the conflict store above only kept DIVERGED edits, an
+            // un-diverged file (no base, or content == base) just vanished.
+            if let Err(e) = self.trash_file(&u.uuid, &abs) {
+                tracing::warn!("cannot trash {} on remote delete: {e}", abs.display());
+            }
             if abs.exists() {
                 let _ = std::fs::remove_file(&abs);
             }
@@ -781,6 +918,10 @@ impl Vault {
                         None => self.threeway(u, peer_name, true)?,
                     }
                 };
+            let is_noop = matches!(outcome, MergeOutcome::Noop);
+            // crash window: the doc is persisted (inside crdt_reconcile /
+            // adopt_crdt_state), the file is written in the arms below
+            self.crash_if_armed()?;
             match outcome {
                 // The note is new for us, we still hold the shared base, or it
                 // is a clean move: adopt the peer's version verbatim with its
@@ -800,6 +941,9 @@ impl Vault {
                         std::fs::create_dir_all(parent)?;
                     }
                     atomic_write(&abs, with_id.as_bytes())?;
+                    // the file now holds the adopted content — the
+                    // intent is done
+                    self.clear_crdt_intent(&u.uuid);
                     incoming.hash = u.hash.clone().unwrap_or_else(|| body_hash(content));
                     (incoming.title, incoming.preview) = crate::note::title_preview(content);
                     incoming.encrypted = frontmatter::is_encrypted(content);
@@ -831,6 +975,9 @@ impl Vault {
                         std::fs::create_dir_all(parent)?;
                     }
                     atomic_write(&abs, with_id.as_bytes())?;
+                    // the file now holds the merged content — the
+                    // intent is done
+                    self.clear_crdt_intent(&u.uuid);
                     let (title, preview) = crate::note::title_preview(&m);
                     self.index.notes.insert(
                         u.uuid,
@@ -859,6 +1006,13 @@ impl Vault {
                 // store): our version stays live, nothing is written. The
                 // update did NOT become the path winner.
                 MergeOutcome::Noop | MergeOutcome::Conflict => {
+                    // a Noop means the content is already shared —
+                    // adopt the newer HLC for it (same content, same
+                    // deletion state) so the LWW coordinate converges in
+                    // one exchange and the note stops being re-sent.
+                    if is_noop {
+                        self.adopt_noop_hlc(u);
+                    }
                     self.save_index()?; // persist the absorbed clock
                     return Ok(false);
                 }
@@ -1008,6 +1162,34 @@ impl Vault {
     /// updates must carry its hash for the peer's verification; it advances
     /// to the merge result once both sides hold that result (reconcile_bases
     /// / the peer's own merge).
+    /// the incoming update resolved to a Noop — we already hold this
+    /// content. Adopt its newer HLC when the content and deletion state
+    /// match (the coordinate is cosmetic then), so the LWW coordinate
+    /// converges in one exchange and the note stops being re-sent by the
+    /// newer side. A Conflict never adopts the HLC: there the content
+    /// genuinely differs and the HLC is the conflict's coordinate.
+    fn adopt_noop_hlc(&mut self, u: &NoteUpdate) {
+        if let Some(local) = self.index.notes.get_mut(&u.uuid) {
+            if local.deleted == u.deleted
+                && local.hash == u.hash.clone().unwrap_or_default()
+                && u.hlc > local.hlc
+            {
+                local.hlc = u.hlc.clone();
+            }
+        }
+    }
+
+    /// test hook: fires the injected crash (see `crdt_fault_after_doc_save`)
+    /// — the process dies after the CRDT doc is persisted and before the
+    /// markdown file is written (the window the intent journal covers).
+    fn crash_if_armed(&self) -> Result<()> {
+        #[cfg(test)]
+        if self.crdt_fault_after_doc_save {
+            bail!("injected crash: between the CRDT doc save and the file write");
+        }
+        Ok(())
+    }
+
     fn write_merged(&mut self, u: &NoteUpdate, merged: &str) -> Result<()> {
         let hlc = self.next_clock();
         let with_id = frontmatter::ensure_id(merged, &u.uuid.to_string());
@@ -1021,6 +1203,8 @@ impl Vault {
                 .with_context(|| format!("mkdir {}", parent.display()))?;
         }
         atomic_write(&abs, with_id.as_bytes())?;
+        // the file now holds the merged content — the intent is done
+        self.clear_crdt_intent(&u.uuid);
         let (title, preview) = crate::note::title_preview(merged);
         self.index.notes.insert(
             u.uuid,
@@ -1188,6 +1372,8 @@ impl Vault {
                 .with_context(|| format!("mkdir {}", parent.display()))?;
         }
         atomic_write(&abs, with_id.as_bytes())?;
+        // a resolved version now backs the file — the intent is done
+        self.clear_crdt_intent(&c.note_uuid);
         let (title, preview) = crate::note::title_preview(&content);
         self.index.notes.insert(
             c.note_uuid,
@@ -1259,11 +1445,18 @@ impl Vault {
     // properties of the data. The three-way merge remains the user-visible
     // conflict DECISION layer (crdt_reconcile below).
 
-    /// This device's stable CRDT client id (assigned once, persisted in the
-    /// index): one writer identity per device across all notes and restarts.
-    /// 32-bit bound: yrs 0.21's update decoder reads client ids as u32, so a
-    /// wider id would be silently truncated on the wire (corrupting history
-    /// identity). 2^32 random ids make a collision between devices ~10^-10.
+    /// A fresh 32-bit CRDT client id. 32-bit bound: yrs 0.21's update
+    /// decoder reads client ids as u32, so a wider id would be silently
+    /// truncated on the wire (corrupting history identity).
+    fn random_crdt_client() -> u64 {
+        (Uuid::new_v4().as_u128() & 0xFFFF_FFFF).max(1) as u64
+    }
+
+    /// This session's CRDT client id (rotated on every `Vault::open` and
+    /// after every full-replacement adopt, see those): one writer identity
+    /// per open session across all notes. The fallback below is defensive —
+    /// open() always sets a valid id, this only covers an index missing the
+    /// field (corrupt / hand-written).
     fn crdt_client(&mut self) -> u64 {
         if self.index.crdt_client.map_or(true, |c| c > 0xFFFF_FFFF) {
             let v = (Uuid::new_v4().as_u128() & 0xFFFF_FFFF) as u64;
@@ -1286,27 +1479,68 @@ impl Vault {
             .join(format!("{uuid}-{peer_id}"))
     }
 
+    fn crdt_intent_path(&self, uuid: &Uuid) -> PathBuf {
+        crate::crdt::Manifest::dir(&self.root)
+            .join("intent")
+            .join(uuid.to_string())
+    }
+
+    fn read_crdt_intent(&self, uuid: &Uuid) -> Option<CrdtIntent> {
+        let raw = std::fs::read_to_string(self.crdt_intent_path(uuid)).ok()?;
+        serde_json::from_str(&raw).ok()
+    }
+
+    fn write_crdt_intent(&self, uuid: &Uuid, content: &str, expected_hash: &str) {
+        let intent = CrdtIntent {
+            expected_hash: expected_hash.to_string(),
+            content: content.to_string(),
+        };
+        let raw = match serde_json::to_string(&intent) {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::warn!("cannot serialize CRDT intent for {uuid}: {e}");
+                return;
+            }
+        };
+        if let Err(e) = crate::fsutil::atomic_write(&self.crdt_intent_path(uuid), raw.as_bytes())
+        {
+            tracing::warn!("cannot write CRDT intent for {uuid}: {e}");
+        }
+    }
+
+    fn clear_crdt_intent(&self, uuid: &Uuid) {
+        let _ = std::fs::remove_file(self.crdt_intent_path(uuid));
+    }
+
     /// The seed content — the text this note's history was bootstrapped
     /// from (or canonically adopted). A verified merge base for any history
-    /// that extends this seed.
+    /// that extends this seed. The content is checked against the hash
+    /// recorded in the manifest — a truncated or corrupt seed means "no
+    /// verified base" (the caller asks), never a fake clean merge with a
+    /// duplicated tail (the same check `read_shared` applies to shared
+    /// records).
     fn read_seed(&self, uuid: &Uuid) -> Option<String> {
-        std::fs::read_to_string(self.crdt_seed_path(uuid)).ok()
+        let m = &self.manifest;
+        let hash = m.notes.get(uuid)?.seed_hash.clone();
+        if hash.is_empty() {
+            return None;
+        }
+        let c = std::fs::read_to_string(self.crdt_seed_path(uuid)).ok()?;
+        (crate::note::sha256_hex(c.as_bytes()) == hash).then_some(c)
     }
 
     /// Record a new seed (bootstrap or adoption): content + the state
-    /// vector it corresponds to.
+    /// vector it corresponds to. Atomic (a crash mid-write leaves the
+    /// previous seed intact — a truncated seed would read as a fake merge
+    /// base, see `read_seed`).
     fn write_seed(&mut self, uuid: &Uuid, content: &str, sv: &[(u64, u32)]) {
         let p = self.crdt_seed_path(uuid);
-        if let Some(dir) = p.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        let _ = crate::fsutil::create_synced(&p, content.as_bytes());
-        let mut m = crate::crdt::Manifest::load(&self.root);
-        if let Some(e) = m.notes.get_mut(uuid) {
+        let _ = crate::fsutil::atomic_write(&p, content.as_bytes());
+        if let Some(e) = self.manifest.notes.get_mut(uuid) {
             e.seed_sv = sv.to_vec();
             e.seed_hash = crate::note::sha256_hex(content.as_bytes());
         }
-        let _ = m.save(&self.root);
+        self.manifest_mutated();
     }
 
     /// Load the note's CRDT doc, bootstrapping it from `file_content` when
@@ -1337,30 +1571,61 @@ impl Vault {
         };
         // The file is the user's truth. When the doc has drifted from it (a
         // legacy merge or an external edit wrote the file without the CRDT
-        // layer), realign the doc's text while keeping its history.
-        if !textually_equal(&doc.content(), file_content)
-            && doc.set_content(file_content).is_err()
-        {
-            return None;
+        // layer), realign the doc's text while keeping its history. An
+        // intent journal entry means the DOC is the truth — it was persisted
+        // ahead of the file and the process died before the file write; roll
+        // the file forward from the doc instead of rolling the merge back.
+        if !textually_equal(&doc.content(), file_content) {
+            let mut rolled_forward = false;
+            if let Some(it) = self.read_crdt_intent(uuid) {
+                let actual = crate::note::sha256_hex(file_content.as_bytes());
+                if it.content == doc.content() && it.expected_hash == actual {
+                    // both sides exactly where the crash left them: finish
+                    // the merge/adopt by writing the file from the doc
+                    if let Some(p) = self.index.notes.get(uuid).map(|s| s.path.clone()) {
+                        match crate::fsutil::atomic_write(
+                            &self.abs_path(&p),
+                            doc.content().as_bytes(),
+                        ) {
+                            Ok(()) => {
+                                tracing::info!(
+                                    "CRDT intent roll-forward for {uuid}: file rewritten from the doc"
+                                );
+                                self.clear_crdt_intent(uuid);
+                                rolled_forward = true;
+                            }
+                            Err(e) => {
+                                tracing::warn!(
+                                    "CRDT intent roll-forward for {uuid} failed: {e} — realigning the doc to the file"
+                                );
+                            }
+                        }
+                    }
+                } else {
+                    tracing::warn!(
+                        "stale CRDT intent for {uuid} (doc or file changed meanwhile) — realigning the doc to the file"
+                    );
+                    self.clear_crdt_intent(uuid);
+                }
+            }
+            if !rolled_forward && doc.set_content(file_content).is_err() {
+                return None;
+            }
         }
         // the seed (and the manifest entry) is recorded exactly once: when
         // the history is created. Without the manifest entry the note would
         // be invisible to the state-vector frame — the peer would never
         // learn the state exists.
-        let m = crate::crdt::Manifest::load(&self.root);
-        if !m.notes.contains_key(uuid) {
+        if !self.manifest.notes.contains_key(uuid) {
             let sv = doc.state_vector_pairs();
             let file_hash = std::fs::read(&path)
                 .ok()
                 .map(|b| crate::note::sha256_hex(&b))
                 .unwrap_or_default();
+            // atomic seed write (see `write_seed`)
             let sp = self.crdt_seed_path(uuid);
-            if let Some(dir) = sp.parent() {
-                let _ = std::fs::create_dir_all(dir);
-            }
-            let _ = crate::fsutil::create_synced(&sp, file_content.as_bytes());
-            let mut m2 = crate::crdt::Manifest::load(&self.root);
-            m2.notes.insert(
+            let _ = crate::fsutil::atomic_write(&sp, file_content.as_bytes());
+            self.manifest.notes.insert(
                 *uuid,
                 crate::crdt::Entry {
                     sv: sv.clone(),
@@ -1368,32 +1633,56 @@ impl Vault {
                     seed_sv: sv.clone(),
                     seed_hash: crate::note::sha256_hex(file_content.as_bytes()),
                     shared: Default::default(),
+                    shared_sv: Default::default(),
                 },
             );
-            let _ = m2.save(&self.root);
+            self.manifest_mutated();
         }
         Some(doc)
     }
 
     /// Persist a doc's state and refresh the manifest cache (SV + hash).
+    /// when the doc's content differs from the markdown file, the doc
+    /// is AHEAD — a merge/adopt result whose file write happens later in
+    /// the caller. The intent journal records that, so a crash in between
+    /// is rolled FORWARD (file from doc) on the next open instead of being
+    /// rolled back (doc to file) by `load_or_bootstrap_crdt`.
     fn save_crdt(&mut self, uuid: &Uuid, doc: &crate::crdt::NoteDoc) {
         if let Err(e) = doc.save() {
             tracing::warn!("cannot persist CRDT state for {uuid}: {e}");
             return;
         }
-        let mut m = crate::crdt::Manifest::load(&self.root);
         let file_hash = std::fs::read(self.crdt_path(uuid))
             .ok()
             .map(|b| crate::note::sha256_hex(&b))
             .unwrap_or_default();
-        m.upsert(*uuid, doc.state_vector_pairs(), file_hash);
-        let _ = m.save(&self.root);
+        self.manifest.upsert(*uuid, doc.state_vector_pairs(), file_hash);
+        self.manifest_mutated();
+        if let Some(p) = self.index.notes.get(uuid).filter(|s| !s.deleted) {
+            if let Ok(file) = std::fs::read_to_string(self.abs_path(&p.path)) {
+                if !textually_equal(&doc.content(), &file) {
+                    self.write_crdt_intent(
+                        uuid,
+                        &doc.content(),
+                        &crate::note::sha256_hex(file.as_bytes()),
+                    );
+                }
+            }
+        }
     }
 
     /// Rebuild this note's doc from a peer's full state (adoption: their
     /// history becomes ours). Returns the doc on success.
     fn adopt_crdt_state(&mut self, uuid: &Uuid, state: &[u8]) -> Option<crate::crdt::NoteDoc> {
-        let client = self.crdt_client();
+        // I5: a full replacement drops our ops, so the next edit must not
+        // continue a client whose clocks a peer may still hold with OTHER
+        // content (we adopt a state that lacks our recently sent ops, then
+        // re-edit under the old client: same (client, clock), different
+        // content — yrs keeps the first-integrated item and drops the new
+        // edit, I2). Rotate the writer id FIRST so the rebuilt doc (and
+        // everything edited through it) starts under a fresh client.
+        let client = Self::random_crdt_client();
+        self.index.crdt_client = Some(client);
         let doc = crate::crdt::NoteDoc::adopt_state(&self.crdt_path(uuid), client, state)
             .inspect_err(|e| tracing::warn!("CRDT adopt for {uuid} failed: {e}"))
             .ok()?;
@@ -1405,32 +1694,57 @@ impl Vault {
     fn remove_crdt(&mut self, uuid: &Uuid) {
         let _ = std::fs::remove_file(self.crdt_path(uuid));
         let _ = std::fs::remove_file(self.crdt_seed_path(uuid));
-        let mut m = crate::crdt::Manifest::load(&self.root);
-        m.notes.remove(uuid);
-        let _ = m.save(&self.root);
+        self.clear_crdt_intent(uuid);
+        self.manifest.notes.remove(uuid);
+        self.manifest_mutated();
     }
 
     /// Record the last content we and `peer_id` both held for this note —
     /// a TRUE convergence point (recorded only after both sides held
     /// exactly this content), usable as a verified merge base later.
-    fn record_shared(&mut self, uuid: &Uuid, peer_id: &str, content: &str) {
+    /// `sv` is the state vector of the doc that holds exactly this content:
+    /// the record is only ever used as a base while both sides' current
+    /// state vectors still extend it.
+    fn record_shared(
+        &mut self,
+        uuid: &Uuid,
+        peer_id: &str,
+        content: &str,
+        sv: &[(u64, u32)],
+    ) {
+        // atomic write — a crash mid-write leaves the previous record
+        // intact (a corrupt record is rejected by `read_shared`'s hash
+        // check anyway, but truncation would needlessly lose the base)
         let p = self.crdt_shared_path(uuid, peer_id);
-        if let Some(dir) = p.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        let _ = crate::fsutil::create_synced(&p, content.as_bytes());
-        let mut m = crate::crdt::Manifest::load(&self.root);
-        if let Some(e) = m.notes.get_mut(uuid) {
+        let _ = crate::fsutil::atomic_write(&p, content.as_bytes());
+        if let Some(e) = self.manifest.notes.get_mut(uuid) {
             e.shared
                 .insert(peer_id.to_string(), crate::note::sha256_hex(content.as_bytes()));
+            e.shared_sv.insert(peer_id.to_string(), sv.to_vec());
         }
-        let _ = m.save(&self.root);
+        self.manifest_mutated();
+    }
+
+    /// Send-side counterpart of record_shared: we stream the peer our full
+    /// state and its advertised state vector is a STRICT subset of ours, so
+    /// it adopts our state this session and (our content, our SV) becomes a
+    /// verified convergence point for the next one. Without this, a
+    /// sender-only device (never the receiver of the note) has no shared
+    /// record at all and every later exchange falls back to the stale seed.
+    pub fn record_outgoing_shared(
+        &mut self,
+        uuid: &Uuid,
+        peer_id: &str,
+        content: &str,
+        sv: &[(u64, u32)],
+    ) {
+        self.record_shared(uuid, peer_id, content, sv);
     }
 
     /// The last content shared with `peer_id` (verified against the
     /// manifest hash), if recorded.
     fn read_shared(&self, uuid: &Uuid, peer_id: &str) -> Option<String> {
-        let m = crate::crdt::Manifest::load(&self.root);
+        let m = &self.manifest; // in-memory manifest
         let hash = m.notes.get(uuid)?.shared.get(peer_id)?.clone();
         let c = std::fs::read_to_string(self.crdt_shared_path(uuid, peer_id)).ok()?;
         (crate::note::sha256_hex(c.as_bytes()) == hash).then_some(c)
@@ -1439,7 +1753,7 @@ impl Vault {
     /// (uuid, sv) for every live note that has CRDT state — the input of
     /// the sender-side delta computation.
     pub fn crdt_states(&self) -> Vec<(crate::Uuid, Vec<(u64, u32)>)> {
-        let m = crate::crdt::Manifest::load(&self.root);
+        let m = &self.manifest; // in-memory manifest
         m.notes
             .iter()
             .filter(|(uuid, _)| {
@@ -1462,7 +1776,7 @@ impl Vault {
     /// The state-vector frame for this device: every live note's (sv,
     /// seed hash), built from the manifest cache — no doc parsing.
     pub fn crdt_state_frame(&self) -> Vec<crate::crdt::NoteState> {
-        let m = crate::crdt::Manifest::load(&self.root);
+        let m = &self.manifest; // in-memory manifest
         m.notes
             .iter()
             .filter(|(uuid, _)| {
@@ -1480,15 +1794,39 @@ impl Vault {
     }
 
     /// The verified merge base for a CRDT update from `u`, if one exists:
-    /// (1) our seed, when the peer's history provably extends it (their SV
-    /// contains our seed client); (2) the last content we both held; (3)
-    /// our seed, when the peer advertises the same seed hash (independent
-    /// bootstraps of the same file — migration). None → the legacy path
-    /// (its base sidecar + verification + ask) decides.
-    fn crdt_base_for(&self, u: &NoteUpdate, their_sv: &[(u64, u32)], their_seed_hash: Option<&str>) -> Option<String> {
-        let m = crate::crdt::Manifest::load(&self.root);
+    /// (1) the last content we both held, when its recorded state vector is
+    /// still contained in BOTH current state vectors (verified); (2)
+    /// our seed, when the peer's history provably extends it (their SV
+    /// contains our seed client); (3) our seed, when the peer advertises
+    /// the same seed hash (independent bootstraps of the same file —
+    /// migration). The verified last-shared base is checked FIRST: it is
+    /// newer than the seed, so a re-edit of already-synced content merges
+    /// against the version the peer actually holds. None → the legacy
+    /// path (its base sidecar + verification + ask) decides.
+    fn crdt_base_for(
+        &self,
+        u: &NoteUpdate,
+        their_sv: &[(u64, u32)],
+        their_seed_hash: Option<&str>,
+        our_sv: &[(u64, u32)],
+    ) -> Option<String> {
+        let m = &self.manifest; // in-memory manifest
         let e = m.notes.get(&u.uuid)?;
-        // (1) our seed, when the peer's history provably extends it: at
+        // (1) the last content we both held — usable only while verified:
+        // the recorded state vector must still be a subset of both current
+        // state vectors. A full-replacement adopt on either side orphans an
+        // unverified record; records written before 0.5.4 carry no
+        // vector and are never used as a base.
+        if let Some(shared) = self.read_shared(&u.uuid, &u.hlc.device) {
+            if let Some(rec_sv) = e.shared_sv.get(&u.hlc.device) {
+                if crate::crdt::sv_subset(rec_sv, their_sv)
+                    && crate::crdt::sv_subset(rec_sv, our_sv)
+                {
+                    return Some(shared);
+                }
+            }
+        }
+        // (2) our seed, when the peer's history provably extends it: at
         // least one client of the seed's state vector appears in the peer's
         // vector at an equal or later clock (their history contains the
         // seed's items).
@@ -1498,9 +1836,7 @@ impl Vault {
         {
             return self.read_seed(&u.uuid);
         }
-        if let Some(shared) = self.read_shared(&u.uuid, &u.hlc.device) {
-            return Some(shared);
-        }
+        // (3) the peer advertises the same seed hash.
         if let Some(their_seed) = their_seed_hash {
             if !e.seed_hash.is_empty() && their_seed == e.seed_hash {
                 return self.read_seed(&u.uuid);
@@ -1558,8 +1894,9 @@ impl Vault {
             // as our seed: our history now provably extends the peer's, so
             // the seed is a verified base for every later three-way.
             if let Some(doc) = self.adopt_crdt_state(&u.uuid, state) {
-                self.write_seed(&u.uuid, theirs, &doc.state_vector_pairs());
-                self.record_shared(&u.uuid, &u.hlc.device, theirs);
+                let sv = doc.state_vector_pairs();
+                self.write_seed(&u.uuid, theirs, &sv);
+                self.record_shared(&u.uuid, &u.hlc.device, theirs, &sv);
             }
             return Ok(Some(MergeOutcome::Adopt));
         };
@@ -1603,11 +1940,15 @@ impl Vault {
                 if doc.shares_history(&their_sv) {
                     if doc.apply_remote(state).is_ok() {
                         self.save_crdt(&u.uuid, &doc);
+                        self.record_shared(&u.uuid, &u.hlc.device, theirs, &doc.state_vector_pairs());
                     }
                 } else if let Some(d) = self.adopt_crdt_state(&u.uuid, state) {
-                    self.write_seed(&u.uuid, theirs, &d.state_vector_pairs());
+                    let sv = d.state_vector_pairs();
+                    self.write_seed(&u.uuid, theirs, &sv);
+                    self.record_shared(&u.uuid, &u.hlc.device, theirs, &sv);
                 }
-                self.record_shared(&u.uuid, &u.hlc.device, theirs);
+                // (no record when neither apply nor adopt succeeded: the
+                // local doc does not hold `theirs`, so nothing is verified)
                 return Ok(Some(MergeOutcome::Adopt));
             }
             // Stale move (we hold an equal-or-newer version): keep ours.
@@ -1652,7 +1993,7 @@ impl Vault {
                         self.save_crdt(&u.uuid, &doc);
                     }
                     self.write_base(&u.uuid, &seed)?;
-                    self.record_shared(&u.uuid, &u.hlc.device, &m);
+                    self.record_shared(&u.uuid, &u.hlc.device, &m, &doc.state_vector_pairs());
                     Ok(Some(MergeOutcome::Merged(m)))
                 }
                 crate::threeway::Merge::Conflict => {
@@ -1664,7 +2005,8 @@ impl Vault {
 
         // Shared histories: the CRDT guarantees convergence; the guard only
         // decides whether to let it through or ask the user.
-        let Some(base) = self.crdt_base_for(u, &their_sv, their_seed_hash) else {
+        let our_sv = doc.state_vector_pairs();
+        let Some(base) = self.crdt_base_for(u, &their_sv, their_seed_hash, &our_sv) else {
             // No verifiable base: the legacy path (its base sidecar +
             // verification + ask) decides.
             return Ok(None);
@@ -1678,8 +2020,8 @@ impl Vault {
                 // outcome the legacy path reaches for ours == base.
                 if doc.apply_remote(state).is_ok() {
                     self.save_crdt(&u.uuid, &doc);
+                    self.record_shared(&u.uuid, &u.hlc.device, theirs, &doc.state_vector_pairs());
                 }
-                self.record_shared(&u.uuid, &u.hlc.device, theirs);
                 return Ok(Some(MergeOutcome::Adopt));
             }
             // We hold an equal-or-newer version (the peer is stale): keep ours.
@@ -1688,12 +2030,27 @@ impl Vault {
         if crate::note::body_hash(&my_content) == crate::note::body_hash(theirs)
             || textually_equal(&my_content, theirs)
         {
-            // Identical content: nothing to decide (their state is a subset
-            // of ours or vice versa — has_updates_for on the SENDER side
-            // already avoids sending pure subsets in the normal case). Both
-            // sides hold exactly this content: a verified shared base.
-            self.adopt_crdt_state(&u.uuid, state);
-            self.record_shared(&u.uuid, &u.hlc.device, theirs);
+            // Identical content: nothing to decide. Merge the peer's
+            // history into ours INSTEAD of replacing the doc: a full
+            // adopt would drop our ops and restart our client's clock under
+            // clocks the peer already holds with other content — the next
+            // edit collides on (client, clock) and is silently dropped.
+            // Concurrent identical edits double on a raw merge (yrs keeps
+            // both inserts), so correct the text to the shared content
+            // deterministically — the same pattern as the Merged branch.
+            // Both sides hold exactly this content: a verified shared base.
+            if doc.apply_remote(state).is_ok() {
+                if doc.content() != theirs {
+                    if let Err(e) = doc.set_content(theirs) {
+                        tracing::warn!(
+                            "cannot correct CRDT content for {} after merge: {e}",
+                            u.uuid
+                        );
+                    }
+                }
+                self.save_crdt(&u.uuid, &doc);
+                self.record_shared(&u.uuid, &u.hlc.device, theirs, &doc.state_vector_pairs());
+            }
             return Ok(Some(MergeOutcome::Noop));
         }
         if crate::frontmatter::is_encrypted(&my_content)
@@ -1706,21 +2063,43 @@ impl Vault {
         match crate::threeway::merge(&base, &my_content, theirs) {
             crate::threeway::Merge::Ok(m) => {
                 // Apply the peer's state onto OURS: the union of both
-                // histories (idempotent — shared items are skipped). For
-                // disjoint edits the CRDT result equals the three-way
-                // result; enforce it as a safety net.
-                if doc.apply_remote(state).is_ok() {
+                // histories (idempotent — shared items are skipped). The
+                // three-way result is a CONFLICT DETECTOR only: the
+                // content result is the CRDT union itself — it is computed
+                // identically on every device, so it converges by
+                // construction. Forcing each side's own three-way text
+                // instead (which orders same-position concurrent inserts by
+                // "ours first") made the two sides' files diverge, and the
+                // stale shared record written with that text could roll
+                // back the peer's lines on the next exchange.
+                //
+                // The one correction kept: concurrent IDENTICAL edits
+                // double on a raw union (yrs keeps both inserts), and the
+                // three-way collapses them — when the union differs from
+                // the three-way text only by duplicated lines, that text
+                // IS the deduplicated union, so take it.
+                let applied = doc.apply_remote(state).is_ok();
+                if applied {
                     let dc = doc.content();
-                    if dc != m {
-                        let _ = doc.set_content(&m);
+                    if dc != m && crate::crdt::is_dedup_of(&dc, &m) {
+                        if let Err(e) = doc.set_content(&m) {
+                            tracing::warn!(
+                                "cannot dedupe CRDT content for {} after merge: {e}",
+                                u.uuid
+                            );
+                        }
                     }
                     self.save_crdt(&u.uuid, &doc);
                 }
                 // The merge was derived against THIS base: make the legacy
                 // write_merged carry its hash for the peer's verification.
                 self.write_base(&u.uuid, &base)?;
-                self.record_shared(&u.uuid, &u.hlc.device, &m);
-                Ok(Some(MergeOutcome::Merged(m)))
+                // Record what the doc ACTUALLY holds at this state (the
+                // union, or the deduplicated text) — never a side-local
+                // three-way variant.
+                let merged = if applied { doc.content() } else { m };
+                self.record_shared(&u.uuid, &u.hlc.device, &merged, &doc.state_vector_pairs());
+                Ok(Some(MergeOutcome::Merged(merged)))
             }
             crate::threeway::Merge::Conflict => {
                 self.record_conflict_crdt(u, &p, theirs, state, peer_name);
@@ -1783,6 +2162,64 @@ impl Vault {
         if let Err(e) = atomic_write(&self.snapshot_path(uuid), old.as_bytes()) {
             tracing::warn!("cannot snapshot the previous version of {uuid}: {e}");
         }
+    }
+
+    /// trash: `.spidernotes/trash/` — files deleted locally or by a
+    /// peer's delete land here before removal, kept for the retention
+    /// window (30 days).
+    fn trash_dir(&self) -> PathBuf {
+        self.root.join(Index::DIR).join("trash")
+    }
+
+    /// Move `abs` into the trash: `trash/<uuid>/<ts>` (ts = deletion
+    /// timestamp in ms; a same-millisecond collision gets a `-1`, `-2`
+    /// suffix). Returns the destination, or `None` when the file is
+    /// already gone.
+    fn trash_file(&self, uuid: &Uuid, abs: &Path) -> Result<Option<PathBuf>> {
+        if !abs.exists() {
+            return Ok(None);
+        }
+        let dir = self.trash_dir().join(uuid.to_string());
+        std::fs::create_dir_all(&dir)?;
+        let ts = crate::hlc::now_ms();
+        let mut name = ts.to_string();
+        let mut dest = dir.join(&name);
+        for n in 1u32.. {
+            if !dest.exists() {
+                break;
+            }
+            name = format!("{ts}-{n}");
+            dest = dir.join(&name);
+        }
+        std::fs::rename(abs, &dest)
+            .with_context(|| format!("trash {} -> {}", abs.display(), dest.display()))?;
+        Ok(Some(dest))
+    }
+
+    /// Delete trash entries older than the retention window (the filename
+    /// IS the deletion timestamp).
+    pub fn prune_trash(&self) -> Result<()> {
+        let Ok(uuids) = std::fs::read_dir(self.trash_dir()) else {
+            return Ok(());
+        };
+        let cutoff_ms = crate::hlc::now_ms().saturating_sub(TRASH_RETENTION_SECS * 1000);
+        for uuid in uuids.flatten() {
+            let Ok(entries) = std::fs::read_dir(uuid.path()) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                let ts: u64 = name
+                    .split('-')
+                    .next()
+                    .and_then(|t| t.parse().ok())
+                    .unwrap_or(0);
+                if ts < cutoff_ms {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Restore the version the note held before its most recent replacement.
@@ -1963,7 +2400,7 @@ impl Vault {
     /// - new `.md` files get a uuid (written into frontmatter)
     /// - files that disappeared become tombstones
     /// - hashes are refreshed
-    pub fn scan_and_repair(&mut self) -> Result<()> {
+    pub fn scan_and_repair(&mut self) -> Result<ScanReport> {
         let mut seen = std::collections::HashSet::new();
         let mut changed = false;
 
@@ -2100,7 +2537,13 @@ impl Vault {
             }
         }
 
-        // tombstone files that vanished
+        // tombstone files that vanished — UNLESS the disappearance is
+        // MASSIVE: a whole-vault file loss (folder moved outside,
+        // cloud client, antivirus, partial restore) is not a user deletion.
+        // Tombstoning would destroy the only local CRDT copies and
+        // propagate the loss to every peer, so the notes are held and the
+        // user must confirm (tombstone_missing_notes) or the files
+        // reappear.
         let gone: Vec<(Uuid, String)> = self
             .index
             .notes
@@ -2108,22 +2551,79 @@ impl Vault {
             .filter(|s| !s.deleted && !seen.contains(&s.path))
             .map(|s| (s.uuid, s.path.clone()))
             .collect();
-        for (u, path) in gone {
-            let hlc = self.next_clock();
-            if let Some(s) = self.index.notes.get_mut(&u) {
-                s.deleted = true;
-                s.hash = String::new();
-                s.hlc = hlc;
-                self.remove_crdt(&u);
-                tracing::info!("tombstoned {} (file gone)", path);
-                changed = true;
+        let gone_count = gone.len();
+        let live: usize = self.index.notes.values().filter(|s| !s.deleted).count();
+        let mass = gone_count > MASS_GONE_MIN
+            && (gone_count as u32) * 100 > (live as u32) * MASS_GONE_PERCENT;
+        if mass {
+            tracing::warn!(
+                "{} of {} live notes have no file on disk — looks like a mass \
+                 disappearance (folder move / cloud client / antivirus), not \
+                 deletions: no tombstones created, confirm with \
+                 tombstone_missing_notes",
+                gone_count,
+                live
+            );
+        }
+        if !mass {
+            for (u, path) in gone {
+                let hlc = self.next_clock();
+                if let Some(s) = self.index.notes.get_mut(&u) {
+                    s.deleted = true;
+                    s.hash = String::new();
+                    s.hlc = hlc;
+                    self.remove_crdt(&u);
+                    tracing::info!("tombstoned {} (file gone)", path);
+                    changed = true;
+                }
             }
         }
 
         if changed {
             self.save_index()?;
         }
-        Ok(())
+        Ok(ScanReport {
+            mass_disappeared: if mass { gone_count } else { 0 },
+        })
+    }
+
+    /// live-indexed notes whose files are missing on disk (read-only —
+    /// no tombstones created). Used for the mass-disappearance threshold
+    /// and the UI state.
+    pub fn missing_notes(&self) -> Vec<(Uuid, String)> {
+        let mut seen = std::collections::HashSet::new();
+        for entry in walk_md(&self.root).into_iter().flatten() {
+            if let Ok(rel) = to_rel_slash(&entry, &self.root) {
+                seen.insert(rel);
+            }
+        }
+        self.index
+            .notes
+            .values()
+            .filter(|s| !s.deleted && !seen.contains(&s.path))
+            .map(|s| (s.uuid, s.path.clone()))
+            .collect()
+    }
+
+    /// confirmation (the mass-disappearance banner): tombstone every
+    /// live note whose file is missing, regardless of the threshold.
+    /// Returns how many notes were tombstoned.
+    pub fn tombstone_missing_notes(&mut self) -> Result<usize> {
+        let gone = self.missing_notes();
+        for (u, path) in &gone {
+            let hlc = self.next_clock();
+            if let Some(s) = self.index.notes.get_mut(u) {
+                s.deleted = true;
+                s.hash = String::new();
+                s.hlc = hlc;
+                self.remove_crdt(u);
+                tracing::info!("tombstoned {} (file gone, user confirmed)", path);
+            }
+        }
+        if !gone.is_empty() {
+            self.save_index()?;
+        }
+        Ok(gone.len())
     }
 
     /// Advance and persist the device clock, returning the new value.
@@ -2912,7 +3412,7 @@ mod tests {
         // also editing after the desync — still conflicts: see
         // `unverified_base_with_local_edit_still_conflicts`.)
         let (mut a, ga) = mk_vault();
-        let s = a.write("n.md", "l1\nl2\nl3").unwrap();
+        let _s = a.write("n.md", "l1\nl2\nl3").unwrap();
         let (mut b, gb) = mk_vault();
         let (uuid, _v0_file) = share(&mut a, &mut b, "n.md");
 
@@ -3540,6 +4040,292 @@ mod tests {
             recoverable(&a, "Aline1"),
             "a's diverged edit was silently lost (no base -> LWW overwrite)"
         );
+    }
+
+    #[test]
+    fn mass_file_disappearance_is_held_for_confirmation() {
+        // the vault's files vanish out-of-band (folder moved outside,
+        // cloud client, antivirus, partial restore) — this is NOT the user
+        // deleting 50 notes. No tombstone (which would destroy the local
+        // CRDT copies and propagate the loss to every peer) until the user
+        // confirms; the scan returns an explicit "mass disappearance"
+        // signal instead of silently deleting.
+        let (mut v, _g) = mk_vault();
+        for i in 0..50 {
+            v.write(&format!("n{i}.md"), &format!("note {i}")).unwrap();
+        }
+        for i in 0..50 {
+            std::fs::remove_file(v.root().join(format!("n{i}.md"))).unwrap();
+        }
+        let report = v.scan_and_repair().unwrap();
+        assert_eq!(
+            report.mass_disappeared, 50,
+            "the scan must signal the mass disappearance"
+        );
+        assert_eq!(
+            v.notes().iter().filter(|s| !s.deleted).count(),
+            50,
+            "no tombstone before the user confirms"
+        );
+        // the confirmation tombstones exactly the missing notes
+        assert_eq!(v.tombstone_missing_notes().unwrap(), 50);
+        assert!(
+            v.notes().iter().all(|s| s.deleted),
+            "after confirmation the missing notes are tombstoned"
+        );
+    }
+
+    #[test]
+    fn few_missing_files_still_tombstone_as_before() {
+        // boundary: below the threshold (<= 5 notes or <= 20% of live
+        // notes) the legacy behavior is kept — a missing file is a deletion.
+        let (mut v, _g) = mk_vault();
+        for i in 0..20 {
+            v.write(&format!("n{i}.md"), &format!("note {i}")).unwrap();
+        }
+        for i in 0..3 {
+            std::fs::remove_file(v.root().join(format!("n{i}.md"))).unwrap();
+        }
+        let report = v.scan_and_repair().unwrap();
+        assert_eq!(report.mass_disappeared, 0, "3 of 20 is below the mass threshold");
+        assert_eq!(
+            v.notes().iter().filter(|s| !s.deleted).count(),
+            17,
+            "below the threshold, missing files are tombstoned as before"
+        );
+    }
+
+    #[test]
+    fn local_delete_without_base_keeps_file_in_trash() {
+        // a local delete of a note with no base used to remove_file with
+        // no preservation. The file must land in .spidernotes/trash/<uuid>/
+        // (30-day retention) instead of vanishing.
+        let (mut v, _g) = mk_vault();
+        let s = v.write("note.md", "keep me").unwrap();
+        assert!(v.read_base(&s.uuid).is_none(), "precondition: no base");
+        v.delete(&s.uuid).unwrap();
+        assert!(!v.root().join("note.md").exists(), "the file is deleted from the vault");
+        let trash = v.root().join(".spidernotes").join("trash").join(s.uuid.to_string());
+        let entries: Vec<PathBuf> =
+            std::fs::read_dir(&trash).unwrap().map(|e| e.unwrap().path()).collect();
+        assert_eq!(entries.len(), 1, "the deleted file must land in the trash");
+        assert!(
+            std::fs::read_to_string(&entries[0]).unwrap().contains("keep me"),
+            "the trash copy must hold the file content"
+        );
+    }
+
+    #[test]
+    fn remote_delete_without_base_keeps_file_in_trash() {
+        // a peer's delete arriving for a note with no base (pre-base
+        // sync / manually copied file) used to remove_file the local copy
+        // with no preservation — the conflict store only kept DIVERGED
+        // edits. The file must land in the trash.
+        let (mut a, _ga) = mk_vault();
+        let s = a.write("n.md", "line1\nline2").unwrap();
+        let (mut b, gb) = mk_vault();
+        let _ = b.apply_update(&s.to_update(Some("line1\nline2".into())), "a").unwrap();
+        // simulate "no base" (e.g. pre-base sync): remove b's base sidecar
+        let base_path = gb.0.join(".spidernotes").join("base").join(s.uuid.to_string());
+        let _ = std::fs::remove_file(&base_path);
+
+        let db = b.delete(&s.uuid).unwrap(); // B deletes (newer)
+        let _applied = a.apply_update(&db.to_update(None), "b").unwrap();
+
+        assert!(!a.root().join("n.md").exists(), "the file is deleted from the vault");
+        let trash = a.root().join(".spidernotes").join("trash").join(s.uuid.to_string());
+        let entries: Vec<PathBuf> =
+            std::fs::read_dir(&trash).unwrap().map(|e| e.unwrap().path()).collect();
+        assert_eq!(entries.len(), 1, "the remotely deleted file must land in the trash");
+        assert!(
+            std::fs::read_to_string(&entries[0]).unwrap().contains("line1"),
+            "the trash copy must hold the file content"
+        );
+    }
+
+    #[test]
+    fn crash_between_doc_save_and_file_write_keeps_the_merge() {
+        // A applies B's disjoint edit. The merged CRDT doc is persisted
+        // (save_crdt) and the process dies before the markdown file is
+        // written. Reopening must roll the file FORWARD from the doc (the
+        // intent journal) — the old behavior realigned the doc to the file,
+        // rolling the merge back as fresh local ops that then propagated
+        // the rollback to the peer.
+        let (mut a, ga) = mk_vault();
+        let _s = a.write("n.md", "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10").unwrap();
+        let (mut b, _gb) = mk_vault();
+        share(&mut a, &mut b, "n.md");
+
+        // one sync round: exchange the full CRDT states so both devices
+        // hold the SAME history (the real sync loop does this — the
+        // identical-content canonical adoption unifies the bootstraps)
+        let sa = a.live_notes().into_iter().find(|n| n.path == "n.md").unwrap();
+        let ca = std::fs::read_to_string(a.root().join("n.md")).unwrap();
+        let mut ua = sa.to_update(Some(ca));
+        ua.crdt = a.crdt_full_state(&sa.uuid);
+        let _ = b.apply_update(&ua, "a").unwrap();
+        let sb = b.live_notes().into_iter().find(|n| n.path == "n.md").unwrap();
+        let cb = std::fs::read_to_string(b.root().join("n.md")).unwrap();
+        let mut ub = sb.to_update(Some(cb));
+        ub.crdt = b.crdt_full_state(&sb.uuid);
+        let _ = a.apply_update(&ub, "b").unwrap();
+
+        // both sides edit disjoint lines offline
+        a.write("n.md", "l1\nl2\nA3\nl4\nl5\nl6\nl7\nl8\nl9\nl10").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        b.write("n.md", "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nB9\nl10").unwrap();
+
+        // A applies B's edit: the merge happens (Merged branch), the doc is
+        // saved, then a crash before the file write (the update carries the
+        // full CRDT state, as the real sync loop does)
+        let sb = b.live_notes().into_iter().find(|n| n.path == "n.md").unwrap();
+        let theirs = std::fs::read_to_string(b.root().join("n.md")).unwrap();
+        let mut update = sb.to_update(Some(theirs));
+        update.crdt = b.crdt_full_state(&sb.uuid);
+        a.crdt_fault_after_doc_save = true;
+        let res = a.apply_update(&update, "b");
+        a.crdt_fault_after_doc_save = false;
+        assert!(res.is_err(), "the injected crash must fire");
+        assert!(
+            !std::fs::read_to_string(a.root().join("n.md")).unwrap().contains("B9"),
+            "precondition: the file was not written before the crash"
+        );
+
+        // reopen, then sync: the intent journal rolls the file forward
+        // from the doc, and the merge reaches the peer
+        let mut a =
+            Vault::open(&ga.0, DeviceIdentity::generate("test-device").unwrap()).unwrap();
+        let sb = b.live_notes().into_iter().find(|n| n.path == "n.md").unwrap();
+        let theirs = std::fs::read_to_string(b.root().join("n.md")).unwrap();
+        let mut update = sb.to_update(Some(theirs));
+        update.crdt = b.crdt_full_state(&sb.uuid);
+        let _ = a.apply_update(&update, "b").unwrap();
+
+        let file = std::fs::read_to_string(a.root().join("n.md")).unwrap();
+        assert!(
+            file.contains("B9"),
+            "B's edit must survive the crash (intent roll-forward): {file}"
+        );
+        assert!(
+            file.contains("A3"),
+            "A's edit must survive the crash (intent roll-forward): {file}"
+        );
+        assert!(
+            file.contains("l1") && file.contains("l10"),
+            "the rest of the content must be intact: {file}"
+        );
+
+        // and the peer holds the same merged content (no rollback ops)
+        let sa = a.live_notes().into_iter().find(|n| n.path == "n.md").unwrap();
+        let ca = std::fs::read_to_string(a.root().join("n.md")).unwrap();
+        let mut update = sa.to_update(Some(ca));
+        update.crdt = a.crdt_full_state(&sa.uuid);
+        let _ = b.apply_update(&update, "a").unwrap();
+        let fb = std::fs::read_to_string(b.root().join("n.md")).unwrap();
+        assert_eq!(file, fb, "both sides must hold the merged content");
+        assert!(a.conflicts().is_empty() && b.conflicts().is_empty());
+    }
+
+    #[test]
+    fn truncated_seed_does_not_merge_cleanly_with_duplicated_tail() {
+        // A's seed file is truncated (a crash mid-write / corruption).
+        // Both devices edit the same line that lives in the truncated tail.
+        // The merge must NOT run against the truncated seed — against it,
+        // both sides "insert" the whole tail at the same position, the
+        // three-way calls that clean, and the result carries the tail twice
+        // (A6 and B6 side by side). The seed's hash mismatch means "no
+        // verified base" = conflict (or the legacy sidecar decides), never
+        // a fake clean merge.
+        let (mut a, ga) = mk_vault();
+        let s = a.write("n.md", "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8").unwrap();
+        let (mut b, _gb) = mk_vault();
+        // B adopts A's history (unknown-note adoption — shared history)
+        let mut ua = s.to_update(Some(std::fs::read_to_string(ga.0.join("n.md")).unwrap()));
+        ua.crdt = a.crdt_full_state(&s.uuid);
+        let _ = b.apply_update(&ua, "a").unwrap();
+        // A keeps the legacy base sidecar (intact) for the fallback path
+        a.set_base(&s.uuid, &std::fs::read_to_string(ga.0.join("n.md")).unwrap())
+            .unwrap();
+
+        // truncate A's seed file: everything from l5 on vanishes from the
+        // base
+        let seed = ga.0.join(".spidernotes").join("crdt").join(format!("{}.seed", s.uuid));
+        let c = std::fs::read_to_string(&seed).unwrap();
+        // cut at the end of the l4 line (no trailing newline): the truncated
+        // base is a clean prefix, so both sides' tail edits look like
+        // same-position inserts against it
+        let cut = c.find("l5\n").expect("seed must contain l5") - 1;
+        std::fs::write(&seed, &c[..cut]).unwrap();
+
+        // both devices edit the same line in the truncated tail
+        a.write("n.md", "l1\nl2\nl3\nl4\nl5\nA6\nl7\nl8").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        b.write("n.md", "l1\nl2\nl3\nl4\nl5\nB6\nl7\nl8").unwrap();
+
+        // sync, both directions (with the CRDT state, as the real loop does)
+        let sa = a.live_notes().into_iter().find(|n| n.path == "n.md").unwrap();
+        let ca = std::fs::read_to_string(a.root().join("n.md")).unwrap();
+        let mut ua = sa.to_update(Some(ca));
+        ua.crdt = a.crdt_full_state(&sa.uuid);
+        let sb = b.live_notes().into_iter().find(|n| n.path == "n.md").unwrap();
+        let cb = std::fs::read_to_string(b.root().join("n.md")).unwrap();
+        let mut ub = sb.to_update(Some(cb));
+        ub.crdt = b.crdt_full_state(&sb.uuid);
+        let _ = b.apply_update(&ua, "a").unwrap();
+        let _ = a.apply_update(&ub, "b").unwrap();
+
+        // no duplicated tail: A6 and B6 must not coexist in either file
+        for (v, tag) in [(&a, "a"), (&b, "b")] {
+            let c = std::fs::read_to_string(v.root().join("n.md")).unwrap();
+            assert!(
+                !(c.contains("A6") && c.contains("B6")),
+                "{tag}: the truncated seed produced a fake clean merge with a duplicated tail: {c}"
+            );
+        }
+        // the acceptable outcome is a conflict (the base cannot be verified)
+        assert!(
+            !a.conflicts().is_empty() || !b.conflicts().is_empty(),
+            "a conflict must be recorded when the base cannot be verified"
+        );
+    }
+
+    #[test]
+    #[ignore = "benchmark: 3000-note first sync (run with --ignored --nocapture)"]
+    fn bench_first_sync_3000_notes() {
+        // the pre-0.5.4 manifest (JSON of ALL notes) was reloaded and
+        // re-saved — 2 fsyncs per save — on EVERY note of a sync
+        // (save_crdt, write_seed, record_shared, load_or_bootstrap_crdt):
+        // O(N^2) manifest IO for the first sync of a big vault. This
+        // benchmark measures the first sync (device B receives all N of
+        // A's notes): wall time + fsync count. Run:
+        //   cargo test -p spidernotes-core --release -- --ignored --nocapture
+        const N: usize = 3000;
+        let (mut a, _env_a) = mk_vault();
+        for i in 0..N {
+            a.write(&format!("n{i:04}.md"), &format!("line1\nline{i}\nline3"))
+                .unwrap();
+        }
+        let (mut b, _env_b) = mk_vault();
+        let updates: Vec<_> = a
+            .live_notes()
+            .into_iter()
+            .map(|s| {
+                let content = std::fs::read_to_string(a.root().join(&s.path)).unwrap();
+                let mut u = s.to_update(Some(content));
+                u.crdt = a.crdt_full_state(&s.uuid);
+                u
+            })
+            .collect();
+
+        crate::fsutil::test_reset_fsync_count();
+        let start = std::time::Instant::now();
+        for u in &updates {
+            b.apply_update(u, "a").unwrap();
+        }
+        let elapsed = start.elapsed();
+        let fsyncs = crate::fsutil::test_fsync_count();
+        eprintln!("BENCH N={N} first-sync: time={elapsed:?} fsyncs={fsyncs}");
+        assert_eq!(b.live_notes().len(), N, "all notes must arrive");
     }
 
     #[test]

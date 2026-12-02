@@ -7,12 +7,34 @@
 use std::io::Write;
 use std::path::Path;
 
+/// Test-only fsync counter (first-sync benchmark): counts every file and directory
+/// fsync performed through this module.
+#[cfg(test)]
+static FSYNC_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+fn count_fsync() {
+    FSYNC_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(test)]
+pub fn test_reset_fsync_count() {
+    FSYNC_COUNT.store(0, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(test)]
+pub fn test_fsync_count() -> usize {
+    FSYNC_COUNT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Create `tmp` and write `data` completely, fsync'd. The caller renames it
 /// into place and syncs the containing directory (see [`sync_dir`]).
 pub fn create_synced(tmp: &Path, data: &[u8]) -> std::io::Result<()> {
     let mut f = std::fs::File::create(tmp)?;
     f.write_all(data)?;
     f.sync_all()?;
+    #[cfg(test)]
+    count_fsync();
     Ok(())
 }
 
@@ -24,7 +46,11 @@ pub fn sync_dir(dir: Option<&Path>) {
     let Some(dir) = dir else { return };
     #[cfg(unix)]
     {
-        let _ = std::fs::File::open(dir).and_then(|d| d.sync_all());
+        let synced = std::fs::File::open(dir).and_then(|d| d.sync_all()).is_ok();
+        if synced {
+            #[cfg(test)]
+            count_fsync();
+        }
     }
     #[cfg(not(unix))]
     {

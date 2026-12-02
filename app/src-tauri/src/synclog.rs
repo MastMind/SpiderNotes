@@ -54,13 +54,13 @@ impl SyncLog {
     /// Called once from the Tauri setup so events can be pushed to the
     /// webview (the "sync-log-updated" event).
     pub fn set_app(&self, app: AppHandle) {
-        *self.app.lock().unwrap() = Some(app);
+        *self.app.lock().unwrap_or_else(|e| e.into_inner()) = Some(app);
     }
 
     /// Where the JSON-lines file lives (the open vault's .spidernotes dir).
     /// `None` until a vault is opened; events still land in the ring.
     pub fn set_file(&self, path: Option<PathBuf>) {
-        *self.file.lock().unwrap() = path;
+        *self.file.lock().unwrap_or_else(|e| e.into_inner()) = path;
     }
 
     /// Record an event: ring + file + webview push. Never fails.
@@ -75,23 +75,23 @@ impl SyncLog {
             detail: detail.into(),
         };
         {
-            let mut g = self.events.lock().unwrap();
+            let mut g = self.events.lock().unwrap_or_else(|e| e.into_inner());
             g.push(ev.clone());
             while g.len() > MAX_EVENTS {
                 g.remove(0);
             }
         }
-        if let Some(path) = self.file.lock().unwrap().clone() {
+        if let Some(path) = self.file.lock().unwrap_or_else(|e| e.into_inner()).clone() {
             let _ = Self::append_file(&path, &ev);
         }
-        if let Some(app) = self.app.lock().unwrap().clone() {
+        if let Some(app) = self.app.lock().unwrap_or_else(|e| e.into_inner()).clone() {
             let _ = app.emit("sync-log-updated", ());
         }
     }
 
     /// The ring, oldest first.
     pub fn events(&self) -> Vec<SyncEvent> {
-        self.events.lock().unwrap().clone()
+        self.events.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     fn append_file(path: &Path, ev: &SyncEvent) -> std::io::Result<()> {

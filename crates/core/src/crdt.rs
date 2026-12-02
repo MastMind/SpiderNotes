@@ -41,6 +41,198 @@ const TEXT_KEY: &str = "main";
 /// applied as a full replace — still correct, just coarser granularity.
 const MAX_DIFF_CELLS: u128 = 4_000_000;
 
+/// run a yrs decode+integrate behind the wire-format guard and under
+/// `catch_unwind`. Two distinct failure classes of corrupt/malicious input:
+///
+/// 1. yrs 0.21's v1 decoder makes INFALLIBLE allocations sized by
+///    attacker-controlled varints (`HashMap::with_capacity` /
+///    `Vec::with_capacity` in `Any::decode`'s Map/Array cases — reachable
+///    from ANY and DOC content blocks — and in the delete-set `IdRange`).
+///    An allocation failure there ABORTS the whole process (SIGABRT,
+///    uncatchable — fixed upstream in yrs 0.28 via `try_reserve`). A
+///    15-byte payload kills the app. `validate_v1_update` rejects such
+///    payloads before they reach the decoder.
+/// 2. other malformed input can make the decoder/integrator PANIC; a panic
+///    here would take down the whole process (in the app: the Tauri main
+///    thread). `catch_unwind` turns that into an Err.
+///
+/// The caller treats the resulting Err like any other decode failure —
+/// degrade to the legacy path, a conflict or a re-bootstrap; never die.
+/// The doc is only touched inside the guarded closure, so on a panic the
+/// caller discards it (fresh docs) or skips saving it (live docs — the
+/// on-disk state stays the last good one).
+fn decode_and_integrate(d: &Doc, bytes: &[u8]) -> Result<()> {
+    validate_v1_update(bytes)?;
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+        || -> Result<()> {
+            let update = Update::decode_v1(bytes)?;
+            d.transact_mut().apply_update(update)?;
+            Ok(())
+        },
+    ));
+    match outcome {
+        Ok(r) => r,
+        Err(_) => {
+            anyhow::bail!("yrs panicked on the CRDT input (corrupt or malicious state)")
+        }
+    }
+}
+
+/// Wire-format guard for yrs 0.21.x's v1 update decoder (see
+/// `decode_and_integrate`). A note vault is a TEXT-ONLY document, so a
+/// payload we must accept can only contain GC, skip, deleted, string and
+/// type-branch blocks (content refs 0, 10, 1, 4, 7). Any other content
+/// type is foreign or corrupt — it is exactly the class that reaches the
+/// infallible-allocation paths, so reject the whole payload. The walk also
+/// bounds the delete-set range count by the remaining bytes (each range is
+/// at least two varints), which is the second allocation-bomb site.
+///
+/// The walk mirrors `yrs::update::Update::decode` + `decode_block` +
+/// `ItemContent::decode` + `IdSet::decode` from yrs 0.21.3 byte-for-byte;
+/// it is bounded (every loop iteration consumes at least one byte), so a
+/// hostile count cannot make it spin.
+fn validate_v1_update(data: &[u8]) -> Result<()> {
+    let mut c = V1Cursor { data, pos: 0 };
+    let clients = c.varint()?;
+    for _ in 0..clients {
+        let blocks = c.varint()?;
+        c.varint()?; // client id
+        c.varint()?; // first block clock
+        for _ in 0..blocks {
+            let info = c.byte()?;
+            match info & 0b1111 {
+                0 | 10 => {
+                    c.varint()?; // gc / skip length
+                }
+                1 => {
+                    c.block_header(info)?;
+                    c.varint()?; // deleted length
+                }
+                4 => {
+                    c.block_header(info)?;
+                    c.buf()?; // string
+                }
+                7 => {
+                    c.block_header(info)?;
+                    c.type_ref()?; // branch type
+                }
+                _ => {
+                    anyhow::bail!("v1 update carries non-text content; rejected before decode")
+                }
+            }
+        }
+    }
+    // delete set (IdSet)
+    let clients = c.varint()?;
+    for _ in 0..clients {
+        c.varint()?; // client id
+        let tag = c.varint()?;
+        if tag == 1 {
+            c.ds_range()?;
+        } else {
+            // yrs does `Vec::with_capacity(tag)` here; a valid payload can
+            // hold at most one range per two bytes
+            if u64::from(tag) * 2 > c.remaining() as u64 {
+                anyhow::bail!("v1 update delete-set range count implausible")
+            }
+            for _ in 0..tag {
+                c.ds_range()?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Byte cursor mirroring yrs 0.21's v1 decoder reads (varint / u8 /
+/// length-prefixed buffer), used only by `validate_v1_update`.
+struct V1Cursor<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> V1Cursor<'a> {
+    /// yrs `read_var_u32`: 7-bit groups, wrapping, at most 10 bytes.
+    fn varint(&mut self) -> Result<u32> {
+        let mut num: u32 = 0;
+        let mut len: u32 = 0;
+        loop {
+            let b = self.byte()?;
+            num |= ((b & 0b0111_1111) as u32).wrapping_shl(len);
+            len += 7;
+            if b < 0b1000_0000 {
+                return Ok(num);
+            }
+            if len > 70 {
+                anyhow::bail!("invalid varint in v1 update");
+            }
+        }
+    }
+
+    fn byte(&mut self) -> Result<u8> {
+        let b = *self
+            .data
+            .get(self.pos)
+            .with_context(|| "v1 update truncated")?;
+        self.pos += 1;
+        Ok(b)
+    }
+
+    /// Consume a length-prefixed buffer (varint length + that many bytes).
+    fn buf(&mut self) -> Result<()> {
+        let len = self.varint()? as usize;
+        if self.remaining() < len {
+            anyhow::bail!("v1 update buffer length exceeds payload");
+        }
+        self.pos += len;
+        Ok(())
+    }
+
+    fn remaining(&self) -> usize {
+        self.data.len() - self.pos
+    }
+
+    /// origin / right-origin / parent fields of an item block.
+    fn block_header(&mut self, info: u8) -> Result<()> {
+        if info & 0b1000_0000 != 0 {
+            self.varint()?;
+            self.varint()?;
+        }
+        if info & 0b0100_0000 != 0 {
+            self.varint()?;
+            self.varint()?;
+        }
+        if info & 0b1100_0000 == 0 {
+            let is_named = self.varint()?;
+            if is_named == 1 {
+                self.buf()?;
+            } else {
+                self.varint()?;
+                self.varint()?;
+            }
+            if info & 0b0010_0000 != 0 {
+                self.buf()?;
+            }
+        }
+        Ok(())
+    }
+
+    /// A shared-type branch item's content: the type-ref byte (an
+    /// xml-element name would follow it; we never create those).
+    fn type_ref(&mut self) -> Result<()> {
+        let t = self.byte()?;
+        if t == 3 {
+            self.buf()?;
+        }
+        Ok(())
+    }
+
+    fn ds_range(&mut self) -> Result<()> {
+        self.varint()?; // clock
+        self.varint()?; // length
+        Ok(())
+    }
+}
+
 /// One note's content as a causal document. The doc tracks the EXACT file
 /// bytes (frontmatter included — it is user content too).
 pub struct NoteDoc {
@@ -56,8 +248,7 @@ impl NoteDoc {
         let bytes = std::fs::read(path)
             .with_context(|| format!("read CRDT state {}", path.display()))?;
         let d = Doc::with_client_id(client_id);
-        d.transact_mut()
-            .apply_update(Update::decode_v1(&bytes)?)
+        decode_and_integrate(&d, &bytes)
             .with_context(|| format!("integrate CRDT state {}", path.display()))?;
         Ok(Self {
             doc: d,
@@ -89,9 +280,7 @@ impl NoteDoc {
     /// belong to the peer's writers; our future edits use our own client.
     pub fn adopt_state(path: &Path, client_id: u64, state: &[u8]) -> Result<Self> {
         let d = Doc::with_client_id(client_id);
-        d.transact_mut()
-            .apply_update(Update::decode_v1(state)?)
-            .with_context(|| "adopt peer CRDT state")?;
+        decode_and_integrate(&d, state).with_context(|| "adopt peer CRDT state")?;
         let d = Self {
             doc: d,
             path: path.to_path_buf(),
@@ -104,9 +293,7 @@ impl NoteDoc {
     /// conflict guard to compare histories before applying anything.
     pub fn from_state(client_id: u64, state: &[u8]) -> Result<Self> {
         let d = Doc::with_client_id(client_id);
-        d.transact_mut()
-            .apply_update(Update::decode_v1(state)?)
-            .context("decode peer CRDT state")?;
+        decode_and_integrate(&d, state).context("decode peer CRDT state")?;
         Ok(Self {
             doc: d,
             path: PathBuf::from("/dev/null"),
@@ -167,11 +354,7 @@ impl NoteDoc {
         if bytes.is_empty() {
             return Ok(());
         }
-        let update = Update::decode_v1(bytes).context("decode remote CRDT update")?;
-        self.doc
-            .transact_mut()
-            .apply_update(update)
-            .context("apply remote CRDT update")?;
+        decode_and_integrate(&self.doc, bytes).context("apply remote CRDT update")?;
         Ok(())
     }
 
@@ -316,7 +499,7 @@ pub struct NoteState {
 /// fallback merge base for disjoint histories) and the last content shared
 /// with each peer (a TRUE convergence point — it cannot desync, because it
 /// is recorded only after both sides held exactly this content).
-#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Manifest {
     #[serde(default)]
     pub notes: HashMap<Uuid, Entry>,
@@ -338,6 +521,45 @@ pub struct Entry {
     /// (the content itself lives in `shared/<uuid>-<peer>`).
     #[serde(default)]
     pub shared: HashMap<String, String>,
+    /// peer short id -> the state vector of that shared version (0.5.4):
+    /// a shared record is a usable merge base only while both sides'
+    /// current state vectors still extend it — a full-replacement adopt
+    /// on either side orphans an unverified record. Records written
+    /// before 0.5.4 carry no vector and are treated as unverified.
+    #[serde(default)]
+    pub shared_sv: HashMap<String, Vec<(u64, u32)>>,
+}
+
+/// Does `mine` cover every (client, clock) pair of `theirs` — i.e. is
+/// `theirs` a state-vector subset of `mine` (they hold nothing we lack)?
+pub fn sv_subset(theirs: &[(u64, u32)], mine: &[(u64, u32)]) -> bool {
+    theirs
+        .iter()
+        .all(|(c, k)| mine.iter().any(|(mc, mk)| *mc == *c && *mk >= *k))
+}
+
+/// Is `longer` exactly `shorter` with some of its lines duplicated in
+/// place — the signature of the CRDT doubling, where two devices made the
+/// VERY SAME edit (the raw union keeps both inserts; the three-way merge
+/// collapses identical hunks to one). `shorter` must be an
+/// order-preserving subsequence of `longer`, and every line of `longer`
+/// must occur in `shorter`. (Same-position inserts with DIFFERENT content
+/// are NOT a doubling: there `shorter` is not an order-preserving
+/// subsequence of `longer`, so the union must be kept as-is.)
+pub fn is_dedup_of(longer: &str, shorter: &str) -> bool {
+    let l: Vec<&str> = longer.lines().collect();
+    let s: Vec<&str> = shorter.lines().collect();
+    let mut si = 0usize;
+    for line in &l {
+        if si < s.len() && *line == s[si] {
+            si += 1;
+        }
+    }
+    if si != s.len() {
+        return false;
+    }
+    let s_set: std::collections::HashSet<&str> = s.iter().copied().collect();
+    l.iter().all(|line| s_set.contains(line))
 }
 
 impl Manifest {
@@ -394,6 +616,11 @@ pub fn state_vector_cached(root: &Path, uuid: &Uuid, path: &Path) -> Vec<(u64, u
         return Vec::new();
     };
     if bytes.is_empty() {
+        return Vec::new();
+    }
+    // the file is ours, but disk corruption lands here too — keep the
+    // wire-format guard on this decode as well
+    if validate_v1_update(&bytes).is_err() {
         return Vec::new();
     }
     let Ok(update) = Update::decode_v1(&bytes) else {
@@ -515,6 +742,111 @@ mod tests {
         let b = NoteDoc::bootstrap(&dir.join("b.crdt"), 22, "same").unwrap();
         assert!(!a.shares_history(&b.state_vector_pairs()));
         assert_eq!(a.content(), b.content());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hostile_crdt_payloads_are_rejected_not_fatal() {
+        // yrs 0.21's v1 decoder makes infallible allocations sized by
+        // attacker-controlled varints: `HashMap::with_capacity` /
+        // `Vec::with_capacity` in `Any::decode`'s Map/Array cases
+        // (reachable from ANY content blocks, ref 8) and in
+        // `Options::decode`'s options map (reachable from DOC content
+        // blocks, ref 9), plus a range-list `Vec::with_capacity` in the
+        // delete-set section. An allocation failure there ABORTS the whole
+        // process (SIGABRT — unlike a panic, it cannot be caught): on the
+        // pre-fix code this test kills the test binary with "memory
+        // allocation of N bytes failed". A note vault is a text-only
+        // document, so none of these content types can ever occur in a
+        // payload we must accept — they must be rejected, not fatal.
+        // Layout: [clients, blocks, client, clock, info, origin x2, ...]
+        // ANY-bomb:  info 0b10001000 = HAS_ORIGIN | ref 8 (ANY); content =
+        // one Any value that is a Map (118) with a 2^41 entry count.
+        let any_bomb: &[u8] = &[1, 1, 0, 0, 0b1000_1000, 0, 0, 1, 118, 0x80, 0x80, 0x80, 0x80, 0x80, 0x40];
+        // DOC-bomb:  info 0b10001001 = HAS_ORIGIN | ref 9 (DOC); content =
+        // guid string (len 0) then the same 2^41-count Map.
+        let doc_bomb: &[u8] = &[1, 1, 0, 0, 0b1000_1001, 0, 0, 0, 118, 0x80, 0x80, 0x80, 0x80, 0x80, 0x40];
+        // delete-set bomb: no blocks; one delete-set client with a
+        // 2^32-1 range count (yrs does Vec::with_capacity(count) — a
+        // multi-GB reservation that aborts on memory-limited machines).
+        let ds_bomb: &[u8] = &[1, 0, 1, 0, 0xFF, 0xFF, 0xFF, 0xFF, 0x0F];
+        assert!(NoteDoc::from_state(1, any_bomb).is_err(), "ANY-bomb must be rejected");
+        assert!(NoteDoc::from_state(1, doc_bomb).is_err(), "DOC-bomb must be rejected");
+        assert!(NoteDoc::from_state(1, ds_bomb).is_err(), "delete-set bomb must be rejected");
+
+        // and a real document's payloads must still decode fine
+        let dir = std::env::temp_dir().join(format!("sn-crdt-hostile-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let d = NoteDoc::bootstrap(&dir.join("n.crdt"), 11, "real\ncontent").unwrap();
+        assert!(NoteDoc::from_state(2, &d.full_state()).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validator_accepts_all_real_text_payloads() {
+        // Soundness of `validate_v1_update`: a false rejection would silently
+        // drop REAL sync data, so every payload a text-only vault can produce
+        // (full states, deltas, with deletes/skips/gc and delete-set ranges,
+        // unicode included) must pass the guard. Deterministic LCG.
+        let dir = std::env::temp_dir().join(format!("sn-crdt-sound-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut rng = || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            state
+        };
+
+        let mut a = NoteDoc::bootstrap(&dir.join("a.crdt"), 11, "first\nsecond\nthird\n").unwrap();
+        let mut b = NoteDoc::adopt_state(&dir.join("b.crdt"), 22, &a.full_state()).unwrap();
+        for i in 0..120u64 {
+            // random edit on A (insert / unicode insert / line delete / no-op)
+            let content = a.content();
+            let mut lines: Vec<String> = content.lines().map(str::to_string).collect();
+            let mut new = content.clone();
+            match rng() % 4 {
+                0 => new.push_str(&format!("\nline {}", i)),
+                1 => new.push_str(&format!("\n★ unicode {} ✓", i)),
+                2 => {
+                    if lines.len() > 1 {
+                        let k = (rng() % (lines.len() as u64 - 1)) as usize;
+                        lines.remove(k);
+                        new = lines.join("\n");
+                        new.push('\n');
+                    }
+                }
+                _ => {}
+            }
+            a.apply_edit(&content, &new).unwrap();
+
+            // random edit on B (shared history — plain deltas both ways)
+            let content = b.content();
+            let mut new = content.clone();
+            if rng() % 3 == 0 {
+                new.push_str(&format!("\nfrom-b {}", i));
+            }
+            b.apply_edit(&content, &new).unwrap();
+
+            // every encodable payload must pass the guard
+            for payload in [
+                a.full_state(),
+                b.full_state(),
+                a.encode_for(&b.state_vector_pairs()),
+                b.encode_for(&a.state_vector_pairs()),
+            ] {
+                if !payload.is_empty() {
+                    assert!(
+                        validate_v1_update(&payload).is_ok(),
+                        "step {i}: real text payload rejected by the guard"
+                    );
+                }
+            }
+            // and the guard's verdict must agree with yrs' decodability:
+            // a payload that passes must actually decode
+            let payload = a.full_state();
+            assert!(NoteDoc::from_state(33, &payload).is_ok());
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

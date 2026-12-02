@@ -29,6 +29,9 @@ export const readNote = (uuid: string) => invoke<Note>("read_note", { uuid });
 export const saveNote = (path: string, content: string) =>
   invoke<NoteSummary>("save_note", { path, content });
 export const deleteNote = (uuid: string) => invoke<NoteSummary>("delete_note", { uuid });
+/** confirm the mass file disappearance — tombstones the missing notes. */
+export const confirmMissingNotes = () =>
+  invoke<NoteSummary[]>("confirm_missing_notes");
 export const renameNote = (uuid: string, newPath: string, newTitle?: string) =>
   invoke<NoteSummary>("rename_note", {
     uuid,

@@ -78,6 +78,7 @@ mod tests {
             notes: Default::default(),
             device_clock: None,
             crdt_client: None,
+            crdt_device: None,
         };
         idx.notes.insert(u, sum(u, 100, "me", false));
 

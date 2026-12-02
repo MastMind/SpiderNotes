@@ -3,6 +3,269 @@
 All notable changes to SpiderNotes are documented here. The format is grouped
 by release; within a release, items are grouped by theme.
 
+## [0.5.4] — Sync audit fixes: hostile-input safety, crash-safe merge persistence, verified merge bases, quiet convergence, ~9× faster first sync
+
+### Identical edits no longer drop one side's history; adopts rotate the writer id
+
+When two devices held identical content with different histories (for
+example, both made the same edit offline), the identical-content branch
+replaced the local document with the peer's state. That silently discarded
+the local ops and restarted the writer's clock at a position the peer
+already held with other content — the device's next edit collided with the
+peer's copy of its own earlier edit on `(client, clock)`, and yrs resolved
+the collision by keeping the first-integrated item: the new edit was dropped
+without a conflict, and the state vectors never converged.
+
+- The identical-content branch now merges the peer's history into the local
+  document and corrects the text to the shared content (concurrent
+  identical edits double on a raw CRDT merge — the correction is
+  deterministic, the same pattern as the auto-merge branch). Local ops are
+  kept, and a writer's clock only moves forward.
+- Full-replacement adopts (forced "keep ours" propagation, canonical
+  disjoint-history adoption, new-note and move adoption) rotate the writer
+  id first: the adopted history is a different lineage, so the post-adopt
+  history starts under a fresh client and cannot collide with a peer's copy
+  of the discarded ops.
+
+### A copied or restored vault no longer reuses the CRDT writer id
+
+0.5.3 stored the per-device CRDT writer id in the vault index and reused it
+forever. Copying the vault directory to another machine, cloning a VM,
+restoring a backup (even on the SAME device — the discarded "future" edits
+may still live on peers under the old id), or keeping two live copies of one
+vault meant two independent lineages emitting edits under one writer id. Yrs
+resolves a same `(client, clock)` collision by keeping the first-integrated
+item — the other side's edit is dropped silently, without a conflict, and
+the state vectors never converge.
+
+- **The writer id rotates on every vault open** (`Vault::open`): one writer
+  identity per app session, never per vault file. Copies, clones, restores
+  and duplicate instances each get a fresh id, so two lineages can no
+  longer share a writer.
+- The index now records the `(device, client)` pair of the last writer
+  session; opening the vault on a different device than the index records
+  is logged.
+- Trade-off: every editing session adds one client to a note's state vector
+  (bounded by actual edits — a client appears only once it has ops), so a
+  long-lived vault pays a few KB per sync frame. In exchange the invariant
+  "every writer has a unique identity" holds by construction — no
+  out-of-vault state and no regression detection needed (a same-device
+  restore is indistinguishable from the original using the vault's own
+  contents).
+- Supersedes the 0.5.3 compatibility note "reused across restarts": a
+  0.5.3↔0.5.4 mesh stays safe — the bug was that a copy INHERITED the
+  other lineage's id; a 0.5.4 session's id is always a fresh random draw,
+  so it only collides with a 0.5.3 device's id at the same 2^-32 odds any
+  two random ids already had.
+
+### Re-edits of already-synced content merge against the last shared version
+
+Merge-base selection consulted the note's bootstrap seed BEFORE the last
+content both devices held. A re-edit of an already-synced line was merged
+against the stale seed: relative to the seed, BOTH sides had changed the
+line (one to the earlier edit, one to the new one), and a clean disjoint
+merge became a conflict. A device that only ever SENT the note (never
+received it) had no shared record at all, so even the record it did have
+on the other side could not help.
+
+- The last content shared with a peer is now checked FIRST, and only when
+  VERIFIED: the state vector recorded with it (new `shared_sv` manifest
+  field) must still be a subset of BOTH devices' current state vectors.
+  An unverified record — orphaned by a full-replacement adopt on either
+  side, or written before the peer actually received it (interrupted
+  session) — is never used as a base. This is the first half of the
+  shared-history union fix; the second half (merge results must be the
+  CRDT union, not forced three-way text) is in the entry below.
+- When a device streams its full state to a peer whose advertised state
+  vector is a strict subset of its own (the peer adopts it that session),
+  it records (its content, its state vector) as the shared version — a
+  sender-only device now has a verified convergence point for the next
+  exchange.
+- Records written before 0.5.4 carry no state vector and are never used
+  as a merge base (they fall through to the seed checks); a 0.5.3↔0.5.4
+  mesh is safe in both directions (unknown manifest fields are ignored).
+
+### Shared-history merge results are the CRDT union, not forced three-way text
+
+In the shared-history merge branch, the local three-way result was
+forced into the CRDT whenever it differed from the raw union
+(`set_content(&m)`). Two failure modes: (1) each side's three-way text
+orders concurrent same-position inserts by "ours first", so the two
+sides' forced texts DIFFER — the files diverge, and the forced
+correction's diff ops become new history items that propagate and
+duplicate the inserted lines on every further sync; (2) the merge result
+was recorded as "shared with the peer" before the peer received it —
+after an interrupted session that stale record could be used as a base
+that is not an ancestor of the peer's content, and the three-way diff
+saw the peer's version as having deleted our lines, rolling them back
+and propagating the rollback.
+
+- For shared histories the three-way merge is now a CONFLICT DETECTOR
+  only: the content result is the CRDT union itself — computed
+  identically on every device, so it converges by construction.
+- The identical-edit duplicate protection is kept: concurrent IDENTICAL edits double
+  on a raw union (yrs keeps both inserts). When the union differs from
+  the three-way text only by duplicated lines (the text is an
+  order-preserving subsequence of the union and contains no foreign
+  lines), that text IS the deduplicated union and is taken.
+- The recorded shared version is what the doc ACTUALLY holds at that
+  state (union or deduplicated text), never a side-local three-way
+  variant.
+- The interrupted-session rollback path is additionally closed by the
+  state-vector verification of the last-shared base (the entry above): a
+  record whose vector is not a subset of the peer's current vector is
+  never used as a base.
+
+### Mass file disappearance no longer deletes the vault; deletes go to a trash
+
+`scan_and_repair` tombstoned every indexed note whose file was missing —
+with no threshold. When the vault's files vanished out-of-band (folder
+moved outside the app, cloud client, antivirus, partial restore), EVERY
+note was tombstoned: the local CRDT copies were destroyed and the
+deletion propagated to every peer. And a delete without a merge base
+(local or a peer's) ran `remove_file` with no preservation — the
+conflict store only kept DIVERGED edits.
+
+- **Mass-disappearance threshold:** more than 5 missing files AND more
+  than 20% of the live notes → no tombstones are created. The scan
+  returns an explicit signal (`ScanReport.mass_disappeared`), the app
+  shows a banner, and the notes are tombstoned only after the user
+  confirms (new `Vault::tombstone_missing_notes` / Tauri
+  `confirm_missing_notes`). While held, a sync with a peer that still
+  has the files RESTORES them (the notes stay live). Below the threshold
+  a missing file is still a deletion (legacy behavior).
+- **Trash:** local and remote deletes move the file to
+  `.spidernotes/trash/<uuid>/<ts>` instead of `remove_file`, kept for 30
+  days (pruned on vault open) — including deletes with no merge base.
+- Confirmation tombstones exactly the notes whose files are missing, so
+  the deletion then propagates to the peers.
+
+### A crash between the doc save and the file write no longer rolls the merge back
+
+`crdt_reconcile` persists the merged CRDT document (`save_crdt`) before
+the caller writes the markdown file (`write_merged` / the Adopt arm). A
+process crash in that window left the doc ahead of the file; on the next
+open `load_or_bootstrap_crdt` realigned the doc to the file with
+`set_content` — fresh LOCAL ops that deleted the peer's merged-in lines.
+Those rollback ops then propagated to the peers, rolling the merge back
+on every device.
+
+- **Intent journal** (`.spidernotes/crdt/intent/<uuid>`): `save_crdt`
+  records an intent whenever the doc's content differs from the file —
+  the exact file text the doc holds plus the hash of the file as it was.
+  When the doc and file disagree and a valid intent exists (both sides
+  exactly where the crash left them), the FILE is rewritten from the doc
+  (roll-forward) instead of the doc being realigned to the file. A stale
+  intent (doc or file changed meanwhile — e.g. an external edit while the
+  app was dead) is dropped and the file wins, as before.
+- The intent is cleared wherever the file is written to hold the merged
+  / adopted content (`write_merged`, the Adopt and Merged arms, conflict
+  resolution) and when the note's CRDT state is removed.
+
+### Seed and shared records are written atomically, and the seed is hash-verified
+
+`write_seed` / `record_shared` / the bootstrap seed write used
+`create_synced` — a direct `File::create` on the target path. A crash
+mid-write truncated the file; a truncated seed was then read as a merge
+base (unlike shared records, `read_seed` never checked the recorded
+hash). Against a truncated base both sides' tail edits look like
+same-position inserts, the three-way calls that clean, and the merged
+file carries the tail twice — a fake clean merge with a duplicated tail
+and no conflict.
+
+- **`read_seed` verifies the content against the manifest's `seed_hash`**
+  (the same check `read_shared` applies): a truncated or corrupt seed
+  means "no verified base" — the note falls back to the legacy path
+  (base sidecar + verification) or a conflict, never a fake clean merge.
+- Seed and shared-record writes are atomic (`atomic_write`: temp + fsync
+  + rename): a crash mid-write leaves the previous file intact.
+
+### First sync no longer fsyncs the manifest once per note
+
+Every CRDT operation (doc save/load, seed, shared record) re-read the
+whole sync manifest from disk and re-wrote it with an fsync. A first sync
+of 3000 notes cost 78 000 fsyncs and ~43 s, almost all of it the
+manifest.
+
+- The vault now keeps the manifest in memory: loaded once at open,
+  flushed at most every 128 mutations, plus at the end of a sync session
+  (both directions) and when the vault is dropped.
+- The manifest is a SELF-HEALING CACHE, not a log: if a crash loses a
+  flush, the cached state vectors are stale or missing, so peers simply
+  re-send notes they think we lack — and applying a state we already
+  hold is an idempotent no-op. No data loss: the `.crdt` files, the
+  intent journal and the markdown files keep their per-operation
+  durability unchanged.
+- Measured (first sync of 3000 notes, release build): 42.8 s / 78 000
+  fsyncs → 4.7 s / 54 186 fsyncs. The numbers are pinned by the
+  `bench_first_sync_3000_notes` benchmark (`#[ignore]`, run with
+  `cargo test -p spidernotes-core --release -- --ignored --nocapture`),
+  backed by a test-only fsync counter in `fsutil`.
+
+### Converged vaults stop re-sending identical notes
+
+When two devices made the SAME edit to a note concurrently, each side's
+merge came out as a Noop (peer content already equals local content) —
+but a Noop did not adopt the peer's HLC. The side that ended up with the
+higher HLC then re-advertised the note as "newer" in every subsequent
+state-vector frame, so the mesh re-exchanged the note's full CRDT state
+on every session, forever: a converged vault never went quiet.
+
+- "My HLC is newer" no longer counts as "I have something to send" when
+  path, deleted-state and content hash are all equal — the newer HLC
+  carries no content. (State-vector divergence is still covered: it is a
+  separate `crdt_delta` term of the session.)
+- A Noop now adopts the peer's HLC when the content is already identical
+  (same content, same deleted-state, peer HLC newer): both sides keep the
+  max HLC, so neither re-advertises the note. A converged mesh is silent
+  about it again — until something actually changes.
+
+### A corrupt or malicious CRDT frame can no longer kill the process
+
+The audit's assumed failure class was a decoder PANIC; fuzzing found a
+worse one. yrs 0.21's v1 update decoder performs INFALLIBLE allocations
+sized by attacker-controlled varints — `HashMap::with_capacity` /
+`Vec::with_capacity` in `Any::decode`'s Map/Array cases (reachable from
+ANY and DOC content blocks), in `Options::decode` and in the delete-set
+`IdRange`. A 15-byte crafted payload makes it attempt a multi-GB to
+multi-TiB allocation; when that fails the process ABORTS (SIGABRT —
+unlike a panic, it cannot be caught). A hostile peer frame or a corrupt
+`.crdt` file killed the whole app. (Fixed upstream in yrs 0.28 via
+`try_reserve`; we stay on 0.21.)
+
+- A wire-format guard (`validate_v1_update`) runs before EVERY decode
+  (peer states, deltas and local state files): a note vault is a
+  text-only document, so only GC/skip/deleted/string/type-branch blocks
+  can ever legitimately occur — any other content type is foreign or
+  corrupt and is rejected before it reaches the decoder. The walk also
+  bounds the delete-set range count by the remaining bytes (the second
+  allocation-bomb site) and mirrors the yrs 0.21.3 decoder
+  byte-for-byte; it is bounded (every loop iteration consumes a byte),
+  so hostile counts cannot make it spin.
+- The decode+integrate additionally runs under `catch_unwind`: a decoder
+  or integrator panic becomes an Err like any other decode failure —
+  degrade to the legacy path, a conflict or a re-bootstrap, never die.
+- New `fuzz/` crate (libfuzzer-sys, standalone from the workspace):
+  `fuzz_crdt_update` (every byte pattern through `NoteDoc::from_state`)
+  and `fuzz_note_update` (the JSON note-update frame). The 15-byte bombs
+  are pinned by the `hostile_crdt_payloads_are_rejected_not_fatal`
+  regression test, and the guard's soundness (it must never reject a
+  real text payload) by `validator_accepts_all_real_text_payloads`.
+- App hardening: 52 `Mutex::lock().unwrap()` sites in the Tauri layer now
+  recover the guard on poison (`unwrap_or_else(|e| e.into_inner())`): a
+  panic inside a lock no longer takes down the app on the next lock.
+
+### Compatibility
+
+- **0.5.3 ↔ 0.5.4 mesh: fully interoperable.** The sync protocol is
+  unchanged in 0.5.4 — every fix is in merge, persistence and decode
+  behavior — so older and newer devices exchange the same frames and
+  converge as before. The new per-device state (intent journal, `shared_sv`
+  manifest records, in-memory manifest cache) is local and additive.
+- **No data migration.** The vault layout is unchanged; 0.5.3 vaults open
+  directly, pre-0.5.4 shared records simply stay unverified until
+  re-recorded by a 0.5.4 session.
+
 ## [0.5.3] — CRDT mesh sync: order-independent convergence
 
 ### How sync now works

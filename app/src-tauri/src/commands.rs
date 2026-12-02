@@ -29,6 +29,10 @@ pub struct OpenResult {
     /// `<video>`/`<audio>` resolve to http://127.0.0.1:<port>/<rel> because
     /// WebKit's media pipeline cannot play large files from asset:/blob:.
     pub media_port: u16,
+    /// live notes whose files are missing in a MASS disappearance
+    /// (> 5 and > 20%): no tombstones were created — the UI must ask the
+    /// user to confirm with `confirm_missing_notes`. 0 otherwise.
+    pub mass_disappeared: usize,
 }
 
 #[derive(serde::Serialize)]
@@ -127,7 +131,7 @@ pub fn emit_peers(app: &AppHandle, st: &AppState) {
 /// gets the merged view (mDNS + relay) through the event.
 fn broadcast_peers(app: &AppHandle, st: &AppState, peers: &[PeerInfo]) {
     if !peers.is_empty() {
-        *st.peers_cache.lock().unwrap() = peers.to_vec();
+        *st.peers_cache.lock().unwrap_or_else(|e| e.into_inner()) = peers.to_vec();
         persist_peers(&st.peers_path, peers);
     }
     emit_peers(app, st);
@@ -156,7 +160,7 @@ async fn sync_vault_with_peers(
         loop {
             attempt += 1;
             let _gate = st.sync_gate.lock().await;
-            let Some(mut v) = vault.lock().unwrap().clone() else {
+            let Some(mut v) = vault.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
                 tracing::warn!("sync: no vault is open");
                 break;
             };
@@ -176,7 +180,7 @@ async fn sync_vault_with_peers(
             // Relay peers: no direct route, the sync protocol runs over a
             // relay session stream (same frames, end-to-end encrypted).
             let res = if p.via_server {
-                let handle = st.server_handle.lock().unwrap().clone();
+                let handle = st.server_handle.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 let Some(stream) = handle.and_then(|h| h.open_session(&p.device_id)) else {
                     tracing::warn!("sync: relay not connected, skipping {}", p.name);
                     break;
@@ -249,10 +253,10 @@ async fn sync_vault_with_peers(
                     // locks the same mutex (an if-let scrutinee guard stays
                     // alive through the body -> re-entrant std Mutex lock =
                     // self-deadlock that orphans the lock forever).
-                    let kept_opt = st.vault.lock().unwrap().clone();
+                    let kept_opt = st.vault.lock().unwrap_or_else(|e| e.into_inner()).clone();
                     if let Some(mut kept) = kept_opt {
                         match kept.scan_and_repair() {
-                            Ok(()) => st.put_vault(kept),
+                            Ok(_) => st.put_vault(kept),
                             Err(se) => tracing::warn!("post-failure rescan: {se}"),
                         }
                     }
@@ -351,7 +355,7 @@ fn schedule_push(app: AppHandle, st: AppState) {
             // read): any change with seq <= `before` is guaranteed to be
             // inside the cloned vault.
             let before = st.change_seq.load(Ordering::SeqCst);
-            if st.vault.lock().unwrap().is_none() {
+            if st.vault.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
                 st.push_pending.store(false, Ordering::SeqCst);
                 return;
             }
@@ -391,7 +395,7 @@ fn recreate_discovery(
     match Discovery::start(identity, port) {
         Ok(new_disc) => {
             *discovery = new_disc;
-            *peers_cache.lock().unwrap() = old;
+            *peers_cache.lock().unwrap_or_else(|e| e.into_inner()) = old;
         }
         Err(e) => tracing::warn!("mDNS restart failed: {e}"),
     }
@@ -406,7 +410,7 @@ fn start_p2p(
     // A single stop handle lets `restart_p2p` tear down all loops of this
     // P2P generation (accept / discovery / ticker) on demand.
     let (stop_tx, _initial) = tokio::sync::watch::channel(false);
-    *st.p2p_stop.lock().unwrap() = Some(stop_tx.clone());
+    *st.p2p_stop.lock().unwrap_or_else(|e| e.into_inner()) = Some(stop_tx.clone());
 
     // accept loop
     let (conn_tx, mut conn_rx) = tokio::sync::mpsc::channel::<TcpStream>(4);
@@ -452,7 +456,7 @@ fn start_p2p(
                 tracing::info!("P2P: local sync in progress, rejecting incoming connection");
                 continue;
             };
-            let Some(mut vault) = vaults_r.lock().unwrap().clone() else {
+            let Some(mut vault) = vaults_r.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
                 tracing::warn!("P2P connection received, but no vault is open");
                 continue;
             };
@@ -487,7 +491,7 @@ fn start_p2p(
                         ),
                     );
                     record_new_conflicts_from(&vault, &log_r, &report.peer_name, &before_conflicts);
-                    *vaults_r.lock().unwrap() = Some(vault);
+                    *vaults_r.lock().unwrap_or_else(|e| e.into_inner()) = Some(vault);
                     // an incoming sync is a sync too: refresh the footer's
                     // "last synced" moment
                     last_r.store(now_secs(), Ordering::SeqCst);
@@ -500,10 +504,10 @@ fn start_p2p(
                     // left the disk half-updated. Re-scan the kept vault so
                     // the in-memory index matches the disk before the next
                     // save/sync acts on it.
-                    let kept_opt = vaults_r.lock().unwrap().clone();
+                    let kept_opt = vaults_r.lock().unwrap_or_else(|e| e.into_inner()).clone();
                     if let Some(mut kept) = kept_opt {
                         match kept.scan_and_repair() {
-                            Ok(()) => *vaults_r.lock().unwrap() = Some(kept),
+                            Ok(_) => *vaults_r.lock().unwrap_or_else(|e| e.into_inner()) = Some(kept),
                             Err(se) => tracing::warn!("post-failure rescan: {se}"),
                         }
                     }
@@ -545,9 +549,9 @@ fn start_p2p(
                     // for the same device in merged_peers (syncs would then
                     // target a dead address instead of the relay).
                     let fresh = discovery.peers();
-                    if fresh.is_empty() && !peers_cache.lock().unwrap().is_empty() {
+                    if fresh.is_empty() && !peers_cache.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
                         tracing::info!("mDNS: no peers seen for a full cycle — dropping stale cached peers");
-                        *peers_cache.lock().unwrap() = Vec::new();
+                        *peers_cache.lock().unwrap_or_else(|e| e.into_inner()) = Vec::new();
                         persist_peers(&st_d.peers_path, &[]);
                         broadcast_peers(&app_d, &st_d, &fresh);
                     }
@@ -650,6 +654,9 @@ pub async fn do_open_vault(
     let notes = vault.visible_notes();
     let folders = vault.list_folders();
     let root = vault.root().to_string_lossy().to_string();
+    // mass file disappearance (folder moved, cloud client, antivirus)
+    // is signalled instead of silently tombstoned
+    let mass_disappeared = vault.missing_notes().len();
     // make the vault's files reachable through the asset protocol so the
     // editor can render markdown images/media with local paths
     let _ = app.asset_protocol_scope().allow_directory(&root, true);
@@ -666,13 +673,13 @@ pub async fn do_open_vault(
     // pipeline cannot play large files from the asset: scheme (it probes
     // with a Range request that the protocol answers and then gives up) nor
     // from a large blob: URL — plain HTTP works (see media_server.rs).
-    if let Some(old) = st.media_server.lock().unwrap().take() {
+    if let Some(old) = st.media_server.lock().unwrap_or_else(|e| e.into_inner()).take() {
         old.stop();
     }
     let media_port = match crate::media_server::start(&vault.root().join(".assets")).await {
         Ok(s) => {
             let port = s.port;
-            *st.media_server.lock().unwrap() = Some(s);
+            *st.media_server.lock().unwrap_or_else(|e| e.into_inner()) = Some(s);
             port
         }
         Err(e) => {
@@ -691,6 +698,7 @@ pub async fn do_open_vault(
         peers,
         folders,
         media_port,
+        mass_disappeared,
     })
 }
 
@@ -728,7 +736,7 @@ pub fn default_vault_path(app: AppHandle) -> String {
 pub fn vault_status(app: AppHandle) -> Result<Option<OpenResult>, String> {
     let st = (*app.state::<AppState>()).clone();
     {
-        let guard = st.vault.lock().unwrap();
+        let guard = st.vault.lock().unwrap_or_else(|e| e.into_inner());
         let Some(v) = guard.as_ref() else {
             return Ok(None);
         };
@@ -736,7 +744,7 @@ pub fn vault_status(app: AppHandle) -> Result<Option<OpenResult>, String> {
         let media_port = st
             .media_server
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .as_ref()
             .map(|s| s.port)
             .unwrap_or(0);
@@ -749,6 +757,8 @@ pub fn vault_status(app: AppHandle) -> Result<Option<OpenResult>, String> {
             peers,
             folders: v.list_folders(),
             media_port,
+            // recompute live — files may have vanished since the open
+            mass_disappeared: v.missing_notes().len(),
         }))
     }
 }
@@ -1104,6 +1114,20 @@ pub async fn rescan(app: AppHandle) -> Result<Vec<NoteSummary>, String> {
     Ok(notes)
 }
 
+/// the user confirmed the mass file disappearance (the banner):
+/// tombstone every live note whose file is missing, so the deletion
+/// propagates to the peers. Returns the refreshed note list.
+#[tauri::command]
+pub async fn confirm_missing_notes(app: AppHandle) -> Result<Vec<NoteSummary>, String> {
+    let st = (*app.state::<AppState>()).clone();
+    let _gate = st.sync_gate.lock().await;
+    let mut v = vault_or_err(&st)?;
+    v.tombstone_missing_notes().map_err(|e| e.to_string())?;
+    let notes = v.visible_notes();
+    st.put_vault(v);
+    Ok(notes)
+}
+
 // ---- sync conflicts (three-way merge leftovers) ----
 
 /// Pending conflicts: peer versions that could not be auto-merged. Each one
@@ -1414,23 +1438,23 @@ pub fn set_p2p_port_setting(app: AppHandle, port: u16) -> Result<u16, String> {
         if secret.trim().is_empty() {
             return Err("secret is empty".into());
         }
-        *st.server_cfg.lock().unwrap() = Some(crate::state::ServerCfg {
+        *st.server_cfg.lock().unwrap_or_else(|e| e.into_inner()) = Some(crate::state::ServerCfg {
             host: host.trim().to_string(),
             port,
             room: room.trim().to_string(),
             secret,
         });
     } else {
-        *st.server_cfg.lock().unwrap() = None;
+        *st.server_cfg.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
     restart_server_sync(app.clone(), &st);
     Ok(server_sync_status_inner(&st))
  }
 
  fn server_sync_status_inner(st: &AppState) -> ServerSyncStatus {
-    let cfg = st.server_cfg.lock().unwrap().clone();
-    let connected = st.server_handle.lock().unwrap().as_ref().is_some_and(|h| h.connected());
-    let peer_count = st.server_peers.lock().unwrap().len();
+    let cfg = st.server_cfg.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let connected = st.server_handle.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|h| h.connected());
+    let peer_count = st.server_peers.lock().unwrap_or_else(|e| e.into_inner()).len();
     match cfg {
         Some(c) => ServerSyncStatus {
             enabled: true,
@@ -1439,7 +1463,7 @@ pub fn set_p2p_port_setting(app: AppHandle, port: u16) -> Result<u16, String> {
             port: c.port,
             room: c.room,
             peer_count,
-            status: st.server_status.lock().unwrap().clone(),
+            status: st.server_status.lock().unwrap_or_else(|e| e.into_inner()).clone(),
         },
         None => ServerSyncStatus {
             enabled: false,
@@ -1448,7 +1472,7 @@ pub fn set_p2p_port_setting(app: AppHandle, port: u16) -> Result<u16, String> {
             port: 0,
             room: String::new(),
             peer_count: 0,
-            status: st.server_status.lock().unwrap().clone(),
+            status: st.server_status.lock().unwrap_or_else(|e| e.into_inner()).clone(),
         },
     }
  }
@@ -1470,7 +1494,7 @@ pub async fn restart_p2p(app: AppHandle) -> Result<u16, String> {
     // Always restart (even with the same port): this is also the manual
     // escape hatch for a stuck discovery daemon.
     // tear down the current P2P generation (accept / discovery / ticker loops)
-    if let Some(tx) = st.p2p_stop.lock().unwrap().take() {
+    if let Some(tx) = st.p2p_stop.lock().unwrap_or_else(|e| e.into_inner()).take() {
         let _ = tx.send(true);
     }
     st.p2p_running.store(false, Ordering::SeqCst);
@@ -1517,7 +1541,7 @@ pub async fn sync_with(app: AppHandle, peer: PeerInfo) -> Result<P2pSyncReport, 
             },
         );
         let res = if peer.via_server {
-            let handle = st.server_handle.lock().unwrap().clone();
+            let handle = st.server_handle.lock().unwrap_or_else(|e| e.into_inner()).clone();
             let stream = handle
                 .and_then(|h| h.open_session(&peer.device_id))
                 .ok_or_else(|| "relay server is not connected".to_string())?;
@@ -1572,10 +1596,10 @@ pub async fn sync_with(app: AppHandle, peer: PeerInfo) -> Result<P2pSyncReport, 
                 // P1-6: a failed sync may have left the disk half-updated.
                 // Re-scan the kept vault so the in-memory index matches the
                 // disk before surfacing the error to the UI.
-                let kept_opt = st.vault.lock().unwrap().clone();
+                let kept_opt = st.vault.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 if let Some(mut kept) = kept_opt {
                     match kept.scan_and_repair() {
-                        Ok(()) => st.put_vault(kept),
+                        Ok(_) => st.put_vault(kept),
                         Err(se) => tracing::warn!("post-failure rescan: {se}"),
                     }
                 }

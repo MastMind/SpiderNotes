@@ -81,8 +81,7 @@ pub fn my_delta(
             match theirs.iter().find(|t| t.uuid == m.uuid) {
                 None => true,
                 Some(t) => {
-                    m.hlc > t.hlc
-                        || forced.iter().any(|f| *f == m.uuid)
+                    forced.iter().any(|f| *f == m.uuid)
                         || (asset_delta && !m.deleted && m.assets != t.assets)
                         // 0.5.3: our CRDT state and the peer's diverged
                         // (we hold updates the peer lacks, the histories
@@ -90,6 +89,18 @@ pub fn my_delta(
                         // note must travel even when the LWW hashes agree
                         // (e.g. a canonical-adoption exchange).
                         || !m.deleted && crdt_delta.contains(&m.uuid)
+                        // a newer HLC alone does not make a note worth
+                        // sending — with equal content (hash, path, deleted)
+                        // the HLC divergence is cosmetic: re-sending it
+                        // (with its full CRDT state) every round is the
+                        // pre-0.5.4 infinite re-sync. The coordinate
+                        // converges opportunistically via the Noop handler
+                        // (max HLC) whenever the note travels for another
+                        // reason.
+                        || m.hlc > t.hlc
+                            && (m.path != t.path
+                                || m.deleted != t.deleted
+                                || m.hash != t.hash)
                 }
             }
         })
@@ -173,7 +184,8 @@ mod tests {
                 uuid: u1,
                 path: "a.md".into(),
                 hlc: Hlc::from_parts(100, 0, "me".into()),
-                hash: "h".into(),
+                // a newer VERSION means different content
+                hash: "h2".into(),
                 deleted: false,
                 title: String::new(),
                 preview: String::new(),
@@ -217,6 +229,56 @@ mod tests {
         let mine = vec![s1.clone()];
         let theirs = vec![s1];
         assert!(my_delta(&mine, &theirs, &[], false, &[]).is_empty());
+    }
+
+    #[test]
+    fn delta_skips_equal_content_with_diverged_hlc() {
+        // identical content (hash, path, deleted) with different LWW
+        // coordinates must NOT be re-sent — the HLC divergence is cosmetic
+        // (same content) and the Noop handler converges it when the note
+        // travels for another reason. Re-sending it (with its full CRDT
+        // state) every round is the pre-0.5.4 infinite re-sync.
+        let u = Uuid::new_v4();
+        let mine = vec![NoteSummary {
+            uuid: u,
+            path: "x.md".into(),
+            hlc: Hlc::from_parts(110, 0, "b".into()),
+            hash: "h".into(),
+            deleted: false,
+            title: String::new(),
+            preview: String::new(),
+            encrypted: false,
+            assets: Vec::new(),
+            base_hash: None,
+        }];
+        let theirs = vec![NoteSummary {
+            uuid: u,
+            path: "x.md".into(),
+            hlc: Hlc::from_parts(100, 0, "a".into()),
+            hash: "h".into(),
+            deleted: false,
+            title: String::new(),
+            preview: String::new(),
+            encrypted: false,
+            assets: Vec::new(),
+            base_hash: None,
+        }];
+        assert!(
+            my_delta(&mine, &theirs, &[], false, &[]).is_empty(),
+            "equal content must not be re-sent for a newer HLC alone"
+        );
+        // a different content hash still sends (the newer content wins)
+        let mine_changed = vec![NoteSummary {
+            hash: "h2".into(),
+            ..mine[0].clone()
+        }];
+        assert_eq!(
+            my_delta(&mine_changed, &theirs, &[], false, &[])
+                .iter()
+                .map(|s| s.uuid)
+                .collect::<Vec<_>>(),
+            vec![u]
+        );
     }
 
     #[test]

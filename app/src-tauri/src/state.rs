@@ -104,22 +104,22 @@ pub struct AppState {
 impl AppState {
    /// Remember the key of an unlocked encrypted note.
     pub fn unlock_note(&self, uuid: Uuid, key: [u8; 32]) {
-        self.unlocked.lock().unwrap().insert(uuid, key);
+        self.unlocked.lock().unwrap_or_else(|e| e.into_inner()).insert(uuid, key);
     }
 
     /// Drop the key of a note (lock it).
     pub fn lock_note(&self, uuid: &Uuid) {
-        self.unlocked.lock().unwrap().remove(uuid);
+        self.unlocked.lock().unwrap_or_else(|e| e.into_inner()).remove(uuid);
     }
 
     /// The held key of an unlocked note, if any.
     pub fn note_key(&self, uuid: &Uuid) -> Option<[u8; 32]> {
-        self.unlocked.lock().unwrap().get(uuid).copied()
+        self.unlocked.lock().unwrap_or_else(|e| e.into_inner()).get(uuid).copied()
     }
 
     /// Drop every held key (vault switch / close).
     pub fn lock_all_notes(&self) {
-        self.unlocked.lock().unwrap().clear();
+        self.unlocked.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 
     pub fn new(
@@ -166,7 +166,7 @@ impl AppState {
     /// into a sync target for ourselves).
     pub fn merged_peers(&self) -> Vec<PeerInfo> {
         let mut map: std::collections::HashMap<String, PeerInfo> = std::collections::HashMap::new();
-        for p in self.server_peers.lock().unwrap().iter().chain(self.peers_cache.lock().unwrap().iter())
+        for p in self.server_peers.lock().unwrap_or_else(|e| e.into_inner()).iter().chain(self.peers_cache.lock().unwrap().iter())
         {
             if p.device_id == self.identity.id {
                 continue;
@@ -182,11 +182,11 @@ impl AppState {
     }
 
     pub fn take_vault(&self) -> Option<Vault> {
-        self.vault.lock().unwrap().clone()
+        self.vault.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     pub fn put_vault(&self, vault: Vault) {
-        *self.vault.lock().unwrap() = Some(vault);
+        *self.vault.lock().unwrap_or_else(|e| e.into_inner()) = Some(vault);
     }
 }
 

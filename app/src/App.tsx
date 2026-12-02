@@ -56,6 +56,10 @@ export default function App() {
   const [log, setLog] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  // mass file disappearance — the files of N live notes vanished
+  // out-of-band (folder move / cloud client / antivirus); no tombstones
+  // until the user confirms, so nothing is deleted on the peers yet
+  const [massDisappeared, setMassDisappeared] = useState(0);
   // rename dialog: the note being renamed + the new name being typed
   const [renamingUuid, setRenamingUuid] = useState<string | null>(null);
   const [renameName, setRenameName] = useState("");
@@ -383,6 +387,8 @@ export default function App() {
         setFolders(res.folders);
         setVaultRoot(res.path);
         setMediaPort(res.media_port);
+        // signal a mass file disappearance (no tombstones created)
+        setMassDisappeared(res.mass_disappeared ?? 0);
         // populate the sync footer (p2p settings + relay state)
         if (!cancelled) {
           void refresh();
@@ -989,6 +995,7 @@ export default function App() {
       setFolders(res.folders);
       setVaultRoot(res.path);
       setMediaPort(res.media_port);
+      setMassDisappeared(res.mass_disappeared ?? 0);
       // populate the sync footer (p2p settings + relay state)
       void refresh();
       void refreshAssetReport();
@@ -1001,6 +1008,26 @@ export default function App() {
       setBusy(false);
     }
   }, [pathInput, addLog, refreshAssetReport]);
+
+  // the user confirmed the mass file disappearance — tombstone the
+  // missing notes (the deletion now propagates to the peers)
+  const confirmMassDisappearance = useCallback(async () => {
+    const n = massDisappeared;
+    if (!window.confirm(`Delete ${n} notes? Their files are missing and no copy is left on this device. This deletes them on all synced devices.`)) {
+      return;
+    }
+    setBusy(true);
+    try {
+      const ns = await api.confirmMissingNotes();
+      setNotes(ns);
+      setMassDisappeared(0);
+      addLog(`confirmed mass disappearance: ${n} notes deleted`);
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  }, [massDisappeared, addLog]);
 
   // native folder picker -> fills the welcome screen's path field
   const pickVault = useCallback(async () => {
@@ -1515,6 +1542,23 @@ export default function App() {
             {showSidebar ? <ChevronLeftIcon /> : <ChevronRightIcon />}
           </button>
           <div className="main-content">
+            {massDisappeared > 0 && (
+              <div className="note-locked-banner">
+                <WarnIcon size={14} />
+                <span>
+                  {massDisappeared} note files are missing — this looks like a
+                  mass disappearance (folder moved / cloud client), not a
+                  deletion. Nothing is deleted on your peers until you confirm.
+                </span>
+                <button
+                  className="icon-btn"
+                  title="Confirm: delete these notes on all devices"
+                  onClick={() => void confirmMassDisappearance()}
+                >
+                  Delete them…
+                </button>
+              </div>
+            )}
             {selected ? (
             <div className="editor-area">
               {selectedConflict && (
