@@ -11,6 +11,7 @@ import type {
   PeerInfo,
   P2pSettings,
   P2pSyncReport,
+  SaveNoteResult,
   ServerSyncStatus,
   SyncEvent,
   TagCount,
@@ -26,8 +27,11 @@ export const defaultVaultPath = () => invoke<string>("default_vault_path");
 export const vaultStatus = () => invoke<OpenResult | null>("vault_status");
 export const listNotes = () => invoke<NoteSummary[]>("list_notes");
 export const readNote = (uuid: string) => invoke<Note>("read_note", { uuid });
-export const saveNote = (path: string, content: string) =>
-  invoke<NoteSummary>("save_note", { path, content });
+/** Save a note. `base` is the content the editor was last loaded from:
+ * when the file changed since (a peer sync, an external edit) the backend
+ * three-way-merges the save against it. `null` forces a plain replace. */
+export const saveNote = (path: string, content: string, base?: string | null) =>
+  invoke<SaveNoteResult>("save_note", { path, content, base: base ?? null });
 export const deleteNote = (uuid: string) => invoke<NoteSummary>("delete_note", { uuid });
 /** confirm the mass file disappearance — tombstones the missing notes. */
 export const confirmMissingNotes = () =>

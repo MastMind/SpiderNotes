@@ -83,6 +83,30 @@ impl Drop for Vault {
     }
 }
 
+/// The result of `write_with_base`. A save either wrote the content as-is,
+/// merged it with the version that arrived while the caller (the editor) was
+/// working, or found overlapping changes — in that case NOTHING was written
+/// and the caller must ask the user which version to keep.
+#[derive(Debug)]
+pub enum WriteOutcome {
+    /// The content was written as-is (no base, or the file still held it).
+    Saved(NoteSummary),
+    /// The file changed since `base` (a peer sync pulled in a newer version,
+    /// an external editor touched the file) and the three-way merge of
+    /// (base, content, file) was clean: the MERGED text was written — the
+    /// caller's edits and the newer version's survive together. `content` is
+    /// what the file now holds (and what the editor must display).
+    Merged {
+        summary: NoteSummary,
+        content: String,
+    },
+    /// Overlapping changes: nothing was written. `disk` is the current file
+    /// content — the caller presents both versions and asks. A blind replace
+    /// here would record the newer version's lines as deletions under this
+    /// device's writer and propagate the loss to every peer.
+    Conflict { disk: String },
+}
+
 impl Vault {
     /// Open (or initialize) a vault at `root`.
     /// Runs a filesystem scan to repair the index and assign ids to new files.
@@ -443,6 +467,54 @@ impl Vault {
         self.reconcile_path(&rel)?;
         self.save_index()?;
         Ok(summary)
+    }
+
+    /// `write` with an explicit merge base: `base` is the content the caller
+    /// (the editor) started from. When the file changed since then (a peer
+    /// sync pulled in a newer version, an external editor touched the file),
+    /// the content is three-way-merged against that base instead of
+    /// replacing the file: disjoint edits combine (both survive),
+    /// overlapping edits yield `Conflict` and nothing is written (see
+    /// `WriteOutcome`). `None` base keeps the plain `write` semantics.
+    pub fn write_with_base(
+        &mut self,
+        rel_path: &str,
+        content: &str,
+        base: Option<&str>,
+    ) -> Result<WriteOutcome> {
+        let rel = normalize_rel_path(rel_path)?;
+        if let (Some(base), Some(existing)) =
+            (base, self.find_by_path(&rel).filter(|s| !s.deleted))
+        {
+            if let Ok(prev) = std::fs::read_to_string(self.abs_path(&existing.path)) {
+                if !textually_equal(&prev, base) {
+                    return match crate::threeway::merge(base, content, &prev) {
+                        crate::threeway::Merge::Ok(m) => {
+                            if textually_equal(&m, content) {
+                                // The file's newer lines are exactly the
+                                // caller's own (the same change made twice):
+                                // the plain write is the merge.
+                                Ok(WriteOutcome::Saved(self.write(rel_path, content)?))
+                            } else {
+                                // Write the MERGED text: the doc diff against
+                                // the current file then carries only the
+                                // caller's new lines (the peer's lines are
+                                // already in the file and in the doc's
+                                // history).
+                                Ok(WriteOutcome::Merged {
+                                    summary: self.write(rel_path, &m)?,
+                                    content: m,
+                                })
+                            }
+                        }
+                        crate::threeway::Merge::Conflict => Ok(WriteOutcome::Conflict {
+                            disk: prev,
+                        }),
+                    };
+                }
+            }
+        }
+        Ok(WriteOutcome::Saved(self.write(rel_path, content)?))
     }
 
     /// Delete a note: removes the file and stores a tombstone.
@@ -4838,6 +4910,189 @@ mod tests {
             e.sv, before_sv,
             "the manifest SV must not change: a colliding state was not applied"
         );
+    }
+
+    #[test]
+    fn stale_editor_autosave_does_not_clobber_peer_edit() {
+        // Field report: two devices, one note, edits in two different places.
+        // Device A has the note OPEN in the editor: its buffer holds the
+        // pre-sync text. A sync pulls B's line-10 edit into A's file while
+        // the buffer is dirty (the editor reload skips dirty notes, by
+        // design — to protect in-flight input). A's pending autosave then
+        // writes the STALE buffer: `write` diffs it against the POST-sync
+        // file, so the diff is a silent DELETE of B's line, recorded as A's
+        // CRDT op and propagated to B. Result: B's edit vanishes from BOTH
+        // devices — "the last sent version wins", no conflict.
+        let base = "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10";
+        let (mut a, ga) = mk_vault();
+        let s = a.write("n.md", base).unwrap();
+        let (mut b, gb) = mk_vault();
+
+        // A opens the note in the editor: the base the editor will pass on
+        // save is the file content it was loaded from (frontmatter included)
+        let editor_base = std::fs::read_to_string(ga.0.join("n.md")).unwrap();
+        assert!(editor_base.contains(base));
+
+        // one exchange: b adopts a's state (shared history from then on)
+        let ca = std::fs::read_to_string(ga.0.join("n.md")).unwrap();
+        let mut ua = s.to_update(Some(ca));
+        ua.crdt = a.crdt_full_state(&s.uuid);
+        b.apply_update(&ua, "a").unwrap();
+
+        // a edits line 1 (autosaved), b edits line 10 (different places)
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let a_edit = editor_base.replace("l1\n", "L1\n");
+        a.write("n.md", &a_edit).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let cb = std::fs::read_to_string(gb.0.join("n.md")).unwrap();
+        b.write("n.md", &cb.replace("l10", "L10b")).unwrap();
+
+        // full exchange both ways -> both files hold both edits
+        let sa = a.get(&s.uuid).unwrap();
+        let ca = std::fs::read_to_string(ga.0.join("n.md")).unwrap();
+        let mut ua = sa.to_update(Some(ca));
+        ua.crdt = a.crdt_full_state(&s.uuid);
+        b.apply_update(&ua, "a").unwrap();
+        let sb = b.get(&s.uuid).unwrap();
+        let cb = std::fs::read_to_string(gb.0.join("n.md")).unwrap();
+        let mut ub = sb.to_update(Some(cb));
+        ub.crdt = b.crdt_full_state(&s.uuid);
+        a.apply_update(&ub, "b").unwrap();
+        let fa = std::fs::read_to_string(ga.0.join("n.md")).unwrap();
+        let fb = std::fs::read_to_string(gb.0.join("n.md")).unwrap();
+        assert!(fa.contains("L1") && fa.contains("L10b"), "a: {fa}");
+        assert!(fb.contains("L1") && fb.contains("L10b"), "b: {fb}");
+
+        // A's editor buffer = the PRE-sync text (a's own edit, no L10b):
+        // it survived the sync (dirty notes are not reloaded) and its
+        // autosave fires now. The editor passes the content it was loaded
+        // from — the save merges against it instead of replacing the
+        // post-sync file.
+        let out = a
+            .write_with_base("n.md", &a_edit, Some(&editor_base))
+            .unwrap();
+        match &out {
+            WriteOutcome::Merged { content, .. } => {
+                assert!(
+                    content.contains("L1") && content.contains("L10b"),
+                    "the merge must keep both edits: {content}"
+                );
+            }
+            other => panic!("expected a clean merge, got {other:?}"),
+        }
+        let fa = std::fs::read_to_string(ga.0.join("n.md")).unwrap();
+        assert!(
+            fa.contains("L1") && fa.contains("L10b"),
+            "a's file must hold both edits: {fa}"
+        );
+
+        // the next exchange propagates the merged save
+        let sa = a.get(&s.uuid).unwrap();
+        let ca = std::fs::read_to_string(ga.0.join("n.md")).unwrap();
+        let mut ua = sa.to_update(Some(ca));
+        ua.crdt = a.crdt_full_state(&s.uuid);
+        b.apply_update(&ua, "a").unwrap();
+
+        // the peer's edit must survive the stale autosave on BOTH devices
+        assert!(
+            std::fs::read_to_string(gb.0.join("n.md"))
+                .unwrap()
+                .contains("L10b"),
+            "b's edit must survive a's stale autosave: {}",
+            std::fs::read_to_string(gb.0.join("n.md")).unwrap()
+        );
+    }
+
+    #[test]
+    fn write_with_base_overlapping_edits_writes_nothing_and_asks() {
+        // The editor and the file changed the SAME lines since the editor
+        // loaded the note: the merge is impossible, so nothing is written
+        // and the outcome carries the disk version — the caller asks the
+        // user which version to keep (never a silent overwrite either way).
+        let base = "l1\nl2\nl3";
+        let (mut a, ga) = mk_vault();
+        let s = a.write("n.md", base).unwrap();
+        let (mut b, gb) = mk_vault();
+        // the editor loaded the note before b's edit arrived
+        let editor_base = std::fs::read_to_string(ga.0.join("n.md")).unwrap();
+
+        // shared history: b adopts a's state
+        let ca = std::fs::read_to_string(ga.0.join("n.md")).unwrap();
+        let mut ua = s.to_update(Some(ca));
+        ua.crdt = a.crdt_full_state(&s.uuid);
+        b.apply_update(&ua, "a").unwrap();
+
+        // b rewrites line 1 and it reaches a (a's file now holds B1)
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        b.write("n.md", "B1\nl2\nl3").unwrap();
+        let sb = b.get(&s.uuid).unwrap();
+        let cb = std::fs::read_to_string(gb.0.join("n.md")).unwrap();
+        let mut ub = sb.to_update(Some(cb));
+        ub.crdt = b.crdt_full_state(&s.uuid);
+        a.apply_update(&ub, "b").unwrap();
+        let before = std::fs::read_to_string(ga.0.join("n.md")).unwrap();
+        assert!(before.contains("B1"));
+
+        // a's editor (still on the loaded base) rewrote line 1 its own way
+        let a_edit = editor_base.replace("l1\n", "A1\n");
+        let out = a
+            .write_with_base("n.md", &a_edit, Some(&editor_base))
+            .unwrap();
+        match out {
+            WriteOutcome::Conflict { disk } => {
+                assert_eq!(disk, before, "the disk version must be returned as-is");
+            }
+            other => panic!("expected a conflict, got {other:?}"),
+        }
+        // nothing was written: the file still holds b's version
+        assert_eq!(
+            std::fs::read_to_string(ga.0.join("n.md")).unwrap(),
+            before,
+            "a conflicting save must not touch the file"
+        );
+        assert!(a.conflicts().is_empty(), "this is a save conflict, not a sync conflict");
+    }
+
+    #[test]
+    fn write_with_base_unchanged_file_keeps_plain_write() {
+        // base == current file (no concurrent change): a plain write,
+        // outcome Saved, nothing merged.
+        let (mut a, ga) = mk_vault();
+        a.write("n.md", "l1\nl2").unwrap();
+        let base = std::fs::read_to_string(ga.0.join("n.md")).unwrap();
+        let out = a
+            .write_with_base("n.md", &base.replace("l1\n", "L1\n"), Some(&base))
+            .unwrap();
+        match out {
+            WriteOutcome::Saved(_) => {}
+            other => panic!("expected a plain save, got {other:?}"),
+        }
+        let after = std::fs::read_to_string(ga.0.join("n.md")).unwrap();
+        assert!(
+            after.contains("L1\nl2"),
+            "the plain write must land: {after}"
+        );
+    }
+
+    #[test]
+    fn write_with_base_none_base_replaces_even_when_file_changed() {
+        // No base (the caller does not know what it started from): the old
+        // unconditional write semantics — used for the explicit
+        // "keep my version" resolution and for programmatic writes.
+        let (mut a, ga) = mk_vault();
+        a.write("n.md", "l1\nl2").unwrap();
+        // the file changes out-of-band
+        let p = ga.0.join("n.md");
+        let c = std::fs::read_to_string(&p).unwrap();
+        std::fs::write(&p, c.replace("l2", "external\nl2")).unwrap();
+        let out = a.write_with_base("n.md", "L1\nl2", None).unwrap();
+        match out {
+            WriteOutcome::Saved(_) => {}
+            other => panic!("expected a plain save, got {other:?}"),
+        }
+        let after = std::fs::read_to_string(&p).unwrap();
+        assert!(after.contains("L1") && after.contains("l2"));
+        assert!(!after.contains("external"), "no base: the write replaces");
     }
 
     #[test]

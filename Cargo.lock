@@ -3988,7 +3988,7 @@ dependencies = [
 
 [[package]]
 name = "spidernotes-app"
-version = "0.5.6"
+version = "0.5.7"
 dependencies = [
  "anyhow",
  "axum",
@@ -4013,7 +4013,7 @@ dependencies = [
 
 [[package]]
 name = "spidernotes-core"
-version = "0.5.6"
+version = "0.5.7"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -4035,14 +4035,14 @@ dependencies = [
 
 [[package]]
 name = "spidernotes-fgservice"
-version = "0.5.6"
+version = "0.5.7"
 dependencies = [
  "tauri",
 ]
 
 [[package]]
 name = "spidernotes-p2p"
-version = "0.5.6"
+version = "0.5.7"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4065,7 +4065,7 @@ dependencies = [
 
 [[package]]
 name = "spidernotes-server"
-version = "0.5.6"
+version = "0.5.7"
 dependencies = [
  "anyhow",
  "rand",

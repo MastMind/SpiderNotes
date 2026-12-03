@@ -3,6 +3,50 @@
 All notable changes to SpiderNotes are documented here. The format is grouped
 by release; within a release, items are grouped by theme.
 
+## [0.5.7] — Saves no longer clobber concurrent edits: the editor's save merges against the version it loaded; when the merge is impossible, the app asks
+
+### An editor save merges against the version the editor loaded
+
+Field report: two devices, one note, edits in two different places — and
+sometimes "the last sent version wins": the other side's edit silently
+vanished from BOTH devices. Root cause: the editor keeps its own buffer
+with a debounced autosave. When a sync updates the note on disk while the
+buffer is dirty, the editor deliberately does not reload it (to protect
+in-flight input) — and the pending autosave then wrote the STALE buffer.
+The write was diffed against the POST-sync file, so the diff was a silent
+DELETE of the peer's lines, recorded as this device's own CRDT op and
+propagated to the peer, where it was accepted as a legitimate descendant
+(the local content equaled the verified shared base). No conflict, no
+trace — the peer's edit was gone.
+
+Saves now carry an explicit merge base: the editor passes the content it
+last loaded (`save_note` gains `base`), and the backend
+(`Vault::write_with_base`) compares the file with it:
+
+- the file is unchanged → the plain write, as before;
+- the file changed since (a peer sync, an external editor) → a three-way
+  merge of (base, buffer, file): disjoint edits are combined and the
+  MERGED text is written, so both sides' edits survive. The editor
+  switches to the merged result (`merged` response);
+- the edits overlap → NOTHING is written. The response is a `conflict`
+  carrying the version the file holds, and the app ASKS which version to
+  keep: "Keep my version" is an explicit overwrite (the file's previous
+  bytes stay recoverable from the local snapshot), "Keep the on-disk
+  version" takes the synced text and drops the unsaved editor edits.
+
+The same guarantee covers external editors and any other caller: a save
+whose base has drifted from the file merges or asks — it never blindly
+replaces. A `null` base keeps the unconditional replace (an explicit
+resolution, creating a note).
+
+### Encrypted notes get the same treatment on the plaintext
+
+The merge runs on the plaintext: the current version is decrypted with the
+held key, the three-way merge combines the editor's plaintext with it, and
+the result is re-encrypted with a fresh nonce. Overlapping edits on an
+encrypted note ask the same way (the conflict shows the two plaintext
+versions).
+
 ## [0.5.6] — Passive devices no longer get spurious conflicts; writer-id collisions are refused, not just logged
 
 ### A passive device adopts the peer's newer history instead of conflicting

@@ -53,6 +53,16 @@ export default function App() {
     ours: string;
     theirs: string;
   } | null>(null);
+  // 0.5.7: a save whose edits overlap a concurrent on-disk change (a peer
+  // sync, an external editor). Nothing was written; the user picks which
+  // version to keep. `disk` is the version the file holds, `mine` the
+  // editor's buffer (captured here so the dialog stays correct even if the
+  // note is closed in the meantime).
+  const [saveConflict, setSaveConflict] = useState<{
+    path: string;
+    disk: string;
+    mine: string;
+  } | null>(null);
   const [log, setLog] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -188,6 +198,10 @@ export default function App() {
   foldersRef.current = folders;
   const dirtyRef = useRef(dirty);
   dirtyRef.current = dirty;
+  // 0.5.7: the content the editor was last loaded from — the merge base the
+  // backend uses when the file changed on disk (a peer sync, an external
+  // editor) before the next save. A stale buffer must merge, not clobber.
+  const baseRef = useRef("");
   const autosaveMsRef = useRef(autosaveSecs * 1000);
   autosaveMsRef.current = autosaveSecs * 1000;
 
@@ -312,6 +326,7 @@ export default function App() {
       if (dirtyRef.current) return;
       if (note.content !== docRef.current) {
         setDoc(note.content);
+        baseRef.current = note.content;
         setDirty(false);
       }
     } catch {
@@ -322,6 +337,7 @@ export default function App() {
       if (list && !list.some((x) => x.uuid === uuid)) {
         setSelected(null);
         setDoc("");
+        baseRef.current = "";
       }
     }
   }, []);
@@ -346,6 +362,42 @@ export default function App() {
     },
     [conflictView, addLog, closeConflict, refresh, refreshOpenNote],
   );
+
+  // 0.5.7: save-conflict resolutions. "Keep my version" is an explicit
+  // overwrite (base=null forces the plain replace); the file's previous
+  // bytes stay recoverable from the local snapshot (P1-5). "Keep the
+  // on-disk version" adopts the file: the unsaved editor edits are dropped.
+  const confirmSaveConflictMine = useCallback(async () => {
+    const sc = saveConflict;
+    if (!sc) return;
+    setSaveConflict(null);
+    try {
+      const res = await api.saveNote(sc.path, sc.mine, null);
+      if (res.t === "merged") {
+        setDoc(res.content);
+        baseRef.current = res.content;
+      } else {
+        setDoc(sc.mine);
+        baseRef.current = sc.mine;
+      }
+      setDirty(false);
+      addLog(`kept the editor version: ${sc.path}`);
+      void refresh();
+    } catch (e) {
+      setError(String(e));
+    }
+  }, [saveConflict, addLog, refresh]);
+
+  const confirmSaveConflictDisk = useCallback(() => {
+    const sc = saveConflict;
+    if (!sc) return;
+    setSaveConflict(null);
+    setDoc(sc.disk);
+    baseRef.current = sc.disk;
+    setDirty(false);
+    addLog(`kept the on-disk version: ${sc.path}`);
+    void refresh();
+  }, [saveConflict, addLog, refresh]);
 
   // Encrypted notes can't show their (ciphertext) content in the conflict
   // panel, so it offers keep-mine / keep-theirs only.
@@ -650,6 +702,7 @@ export default function App() {
       const note = await api.readNote(uuid);
       setSelected(uuid);
       setDoc(note.content);
+      baseRef.current = note.content;
       setDirty(false);
       setError("");
     } catch (e) {
@@ -787,9 +840,27 @@ export default function App() {
     const n = notesRef.current.find((x) => x.uuid === uuid);
     if (!n) return;
     try {
-      await api.saveNote(n.path, docRef.current);
+      const res = await api.saveNote(n.path, docRef.current, baseRef.current);
+      if (res.t === "conflict") {
+        // The note changed on disk (a peer sync, an external editor) and the
+        // changes overlap: nothing was written — ask the user which version
+        // to keep instead of letting the stale buffer clobber it.
+        setSaveConflict({ path: n.path, disk: res.disk, mine: docRef.current });
+        addLog(`save conflict on ${n.path}: choose which version to keep`);
+        return;
+      }
+      if (res.t === "merged") {
+        // A sync brought newer lines in while the user was typing: the save
+        // was merged against the loaded base — switch the editor to the
+        // merged result so the buffer and the file agree.
+        setDoc(res.content);
+        baseRef.current = res.content;
+        addLog(`saved (merged with the newer version): ${n.path}`);
+      } else {
+        baseRef.current = docRef.current;
+        addLog(`saved: ${n.path}`);
+      }
       setDirty(false);
-      addLog(`saved: ${n.path}`);
       void refresh();
       // a saved note may have gained/lost asset references — rescan
       void refreshAssetReport();
@@ -1719,6 +1790,52 @@ export default function App() {
                   </div>
                 </>
               )}
+            </div>
+          </div>
+        )}
+
+        {saveConflict && (
+          <div
+            className="conflict-overlay"
+            onClick={(e) => {
+              if (e.target === e.currentTarget) setSaveConflict(null);
+            }}
+          >
+            <div className="conflict-card">
+              <div className="conflict-head">
+                <WarnIcon className="conflict-warn" size={16} />
+                <h2>Save conflict</h2>
+                <button
+                  className="icon-btn"
+                  title="Close"
+                  onClick={() => setSaveConflict(null)}
+                >
+                  <CloseIcon />
+                </button>
+              </div>
+              <div className="muted small">{saveConflict.path}</div>
+              <p className="muted small conflict-hint">
+                This note changed on disk (a peer sync or an external edit)
+                while it was open, and the two sets of changes overlap —
+                they cannot be combined automatically. Pick the version to
+                keep. “Keep my version” overwrites the file (its previous
+                bytes stay in the local snapshot); “Keep the on-disk
+                version” drops your unsaved edits.
+              </p>
+              <div className="conflict-version">
+                <div className="conflict-chip">My version (editor)</div>
+                <pre className="conflict-pre">{saveConflict.mine}</pre>
+                <button onClick={() => void confirmSaveConflictMine()}>
+                  Keep my version
+                </button>
+              </div>
+              <div className="conflict-version">
+                <div className="conflict-chip">On disk (synced)</div>
+                <pre className="conflict-pre">{saveConflict.disk}</pre>
+                <button onClick={confirmSaveConflictDisk}>
+                  Keep the on-disk version
+                </button>
+              </div>
             </div>
           </div>
         )}

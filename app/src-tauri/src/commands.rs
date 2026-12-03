@@ -864,37 +864,127 @@ pub fn lock_note(app: AppHandle, uuid: String) -> Result<(), String> {
 // the edit's HLC is never bumped, so it is never propagated: permanent
 // desync (hit reliably on Android, where the app is frozen in background).
 
+/// The result of `save_note`: the note was written as-is, MERGED with the
+/// version that arrived on disk while the editor was working (the editor
+/// must switch to `content`), or the changes overlap — nothing was written
+/// and the frontend asks the user which version to keep.
+#[derive(Debug, serde::Serialize)]
+#[serde(tag = "t")]
+pub enum SaveNoteResult {
+    #[serde(rename = "saved")]
+    Saved {
+        summary: NoteSummary,
+    },
+    #[serde(rename = "merged")]
+    Merged {
+        summary: NoteSummary,
+        /// The merged content — what the file now holds (and the editor
+        /// must display).
+        content: String,
+    },
+    /// Overlapping changes: nothing was written. `disk` is the current
+    /// (plaintext, for encrypted notes) file content.
+    #[serde(rename = "conflict")]
+    Conflict {
+        /// The version the file holds.
+        disk: String,
+    },
+}
+
+/// `base` is the content the editor was last loaded from (0.5.7). When the
+/// file changed since then (a peer sync pulled in a newer version, an
+/// external editor touched it), the save is three-way-merged against this
+/// base instead of replacing the file: disjoint edits combine, overlapping
+/// edits come back as a `conflict` for the user to resolve. `null` keeps the
+/// plain replace (the explicit "keep my version" resolution, programmatic
+/// writes).
 #[tauri::command]
 pub async fn save_note(
     app: AppHandle,
     path: String,
     content: String,
-) -> Result<NoteSummary, String> {
+    base: Option<String>,
+) -> Result<SaveNoteResult, String> {
     let st = (*app.state::<AppState>()).clone();
     let _gate = st.sync_gate.lock().await;
     let mut v = vault_or_err(&st)?;
-    // Encrypted notes: the editor holds plaintext, the file must hold
-    // ciphertext. Re-encrypt with the held key (the note must be unlocked).
-    // The title metadata is re-derived from the plaintext's heading.
     let rel = spidernotes_core::vault::normalize_rel_path(&path).map_err(|e| e.to_string())?;
     let existing = v.live_notes().into_iter().find(|n| n.path == rel);
-    let file = match existing.filter(|s| s.encrypted) {
+    let result = match existing.filter(|s| s.encrypted) {
+        // Encrypted notes: the editor holds plaintext, the file must hold
+        // ciphertext. The merge runs on the PLAINTEXT (the current version
+        // decrypted with the held key), the result is re-encrypted with a
+        // fresh nonce. The title metadata is re-derived from the heading.
         Some(s) => {
             let key = st
                 .note_key(&s.uuid)
                 .ok_or_else(|| "note is locked: enter its password first".to_string())?;
             let raw = v.read(&s.uuid).map_err(|e| e.to_string())?;
+            let cur_plain = spidernotes_core::crypto::body_bytes(&raw.content)
+                .and_then(|b| spidernotes_core::crypto::decrypt_payload(&b, &key))
+                .map_err(|e| e.to_string())?;
+            if let Some(base) = base.as_deref() {
+                if spidernotes_core::threeway::normalize_newlines(base)
+                    != spidernotes_core::threeway::normalize_newlines(&cur_plain)
+                {
+                    return match spidernotes_core::threeway::merge(base, &content, &cur_plain) {
+                        spidernotes_core::threeway::Merge::Conflict => {
+                            Ok(SaveNoteResult::Conflict { disk: cur_plain })
+                        }
+                        spidernotes_core::threeway::Merge::Ok(m) => {
+                            let (title, _) = spidernotes_core::note::title_preview(&m);
+                            let file =
+                                spidernotes_core::crypto::reencrypt(&raw.content, &title, &m, &key)
+                                    .map_err(|e| e.to_string())?;
+                            let summary = v.write(&path, &file).map_err(|e| e.to_string())?;
+                            st.put_vault(v);
+                            // clone: `_gate` borrows `st` until end of scope
+                            schedule_push(app, st.clone());
+                            if spidernotes_core::threeway::normalize_newlines(&m)
+                                == spidernotes_core::threeway::normalize_newlines(&content)
+                            {
+                                Ok(SaveNoteResult::Saved { summary })
+                            } else {
+                                Ok(SaveNoteResult::Merged {
+                                    summary,
+                                    content: m,
+                                })
+                            }
+                        }
+                    };
+                }
+            }
+            // base is `null` or the file still holds it: a plain save
             let (title, _) = spidernotes_core::note::title_preview(&content);
-            spidernotes_core::crypto::reencrypt(&raw.content, &title, &content, &key)
-                .map_err(|e| e.to_string())?
+            let file = spidernotes_core::crypto::reencrypt(&raw.content, &title, &content, &key)
+                .map_err(|e| e.to_string())?;
+            let summary = v.write(&path, &file).map_err(|e| e.to_string())?;
+            st.put_vault(v);
+            // clone: `_gate` borrows `st` until end of scope
+            schedule_push(app, st.clone());
+            SaveNoteResult::Saved { summary }
         }
-        None => content.clone(),
+        None => {
+            let outcome = v
+                .write_with_base(&path, &content, base.as_deref())
+                .map_err(|e| e.to_string())?;
+            st.put_vault(v);
+            // clone: `_gate` borrows `st` until end of scope
+            schedule_push(app, st.clone());
+            match outcome {
+                spidernotes_core::vault::WriteOutcome::Saved(summary) => {
+                    SaveNoteResult::Saved { summary }
+                }
+                spidernotes_core::vault::WriteOutcome::Merged { summary, content } => {
+                    SaveNoteResult::Merged { summary, content }
+                }
+                spidernotes_core::vault::WriteOutcome::Conflict { disk } => {
+                    SaveNoteResult::Conflict { disk }
+                }
+            }
+        }
     };
-    let s = v.write(&path, &file).map_err(|e| e.to_string())?;
-    st.put_vault(v);
-    // clone: `_gate` borrows `st` until end of scope
-    schedule_push(app, st.clone());
-    Ok(s)
+    Ok(result)
 }
 
 #[tauri::command]

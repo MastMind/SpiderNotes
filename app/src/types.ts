@@ -32,6 +32,15 @@ export interface Note {
   deleted: boolean;
 }
 
+/** Result of `save_note` (0.5.7): the note was written as-is, merged with
+ * the version that arrived on disk while the editor was working (the editor
+ * must switch to `content`), or the changes overlap and nothing was written
+ * (the editor asks the user which version to keep). */
+export type SaveNoteResult =
+  | { t: "saved"; summary: NoteSummary }
+  | { t: "merged"; summary: NoteSummary; content: string }
+  | { t: "conflict"; disk: string };
+
 export interface PeerInfo {
   name: string;
   device_id: string;

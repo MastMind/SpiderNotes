@@ -4,11 +4,13 @@ Local-first Markdown notes with peer-to-peer sync over your home network.
 No cloud, no server: notes are plain `.md` files in a folder you choose, and
 they sync directly between your devices.
 
-> **Status: alpha.** v0.5.0 is the sync data-integrity release: every known
-> silent-data-loss path in the sync engine is closed, and when the app is
-> unsure which version of a note to keep, it keeps both (see
-> [CHANGELOG.md](CHANGELOG.md)). Expect rough edges elsewhere and changing
-> behavior. Back up your vault before trusting it with anything important.
+> **Status: alpha.** Since v0.5.0 every known silent-data-loss path in the
+> sync engine is closed, and when the app is unsure which version of a note
+> to keep — including when YOUR open editor has gone stale against a synced
+> version — it asks instead of picking (see [CHANGELOG.md](CHANGELOG.md)
+> and [SYNC_GUARANTEES.md](SYNC_GUARANTEES.md)). Expect rough edges
+> elsewhere and changing behavior. Back up your vault before trusting it
+> with anything important.
 
 ## Features
 
@@ -29,6 +31,11 @@ they sync directly between your devices.
 - Safe conflict handling: divergent edits are three-way merged, and when the
   app cannot tell which version to keep, it keeps both and lets you resolve
   in the conflict panel — nothing is ever silently discarded
+- **No clobbering your open edit**: when a sync (or an external editor)
+  changes a note while you are typing, your pending save is merged against
+  the version you started from — disjoint edits combine automatically, and
+  when they overlap the app asks which version to keep instead of
+  overwriting either side
 - **Restore previous version** (note context menu): the version replaced by
   a save, a merge or a sync is kept locally and can be brought back
 - Robust sync for large vaults: the per-session payload is capped, so a big
@@ -122,9 +129,12 @@ directly, the direct connection is preferred.
   content hash. Divergent edits are combined with a three-way merge; when
   the app cannot decide which divergent version to keep, it records a
   conflict and keeps both instead of auto-picking one (last-writer-wins only
-  applies to non-divergent updates). Before any note replacement the
-  previous version is saved to a local snapshot ("Restore previous
-  version"). Deletions are synced as tombstones.
+  applies to non-divergent updates). A save from the editor is itself
+  three-way-merged against the version the editor loaded, so a sync that
+  lands mid-typing combines with your edit instead of being clobbered — and
+  overlapping changes ask you which version to keep. Before any note
+  replacement the previous version is saved to a local snapshot ("Restore
+  previous version"). Deletions are synced as tombstones.
 - **Trust** — sync is explicit. Only mutually trusted device IDs exchange
   data; unknown devices can see you on the network but cannot sync.
 

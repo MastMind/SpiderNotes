@@ -206,6 +206,40 @@ aborts, panics down or wedges the process.
   a panic inside a lock no longer kills the app on the next lock
   (0.5.4).
 - Fuzz targets (`fuzz/`, libfuzzer-sys): `fuzz_crdt_update` feeds every
-  byte pattern through `NoteDoc::from_state`; `fuzz_note_update` feeds
-  the JSON note-update frame. The 15-byte abort bombs are pinned by a
+  byte pattern through `NoteDoc::from_state`; `fuzz_note_update` feeds the
+  JSON note-update frame. The 15-byte abort bombs are pinned by a
   regression test (pre-fix: SIGABRT of the test binary) (0.5.4).
+
+## G7 — Editor-save merge (I2)
+
+A save from the editor never silently overwrites a CONCURRENT change —
+a peer sync that landed while the buffer was dirty, or an external editor
+on the same file:
+
+- The editor passes the content it was last loaded from as the save's
+  merge base (`save_note` `base`, 0.5.7). When the file differs from the
+  base, the save is a three-way merge of (base, buffer, file): disjoint
+  edits combine and the MERGED text is written — both sides' edits
+  survive, and the editor switches to the merged result (`merged`
+  response). Pre-0.5.7 the pending autosave of a dirty buffer was diffed
+  against the post-sync file, recording the peer's lines as LOCAL
+  deletions (a legitimate CRDT op, accepted by the peer as a descendant
+  of the verified shared base) and propagating the loss to every peer —
+  "the last sent version wins", with no conflict (the field report that
+  motivated 0.5.7).
+- Overlapping edits write NOTHING and surface as an explicit ask:
+  `save_note` answers `conflict` with the version the file holds, and the
+  app shows both versions. "Keep my version" is an EXPLICIT overwrite
+  (`base = null` forces the plain replace; the file's previous bytes stay
+  in the local P1-5 snapshot); "Keep the on-disk version" adopts the file
+  and drops the unsaved editor edits. The user always decides; the app
+  never picks (0.5.7).
+- The guarantee is at the VAULT level (`Vault::write_with_base`), so it
+  covers external editors and any caller, not just the GUI: a base that
+  drifted from the file merges or asks; a `None` base keeps the
+  unconditional replace semantics (explicit resolutions, note creation)
+  (0.5.7).
+- Encrypted notes: the merge runs on the PLAINTEXT — the current version
+  is decrypted with the held key, the three-way combines the editor's
+  plaintext with it, and the result is re-encrypted with a fresh nonce.
+  The conflict ask shows the two plaintext versions (0.5.7).
