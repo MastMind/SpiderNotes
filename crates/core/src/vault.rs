@@ -52,6 +52,11 @@ pub struct Vault {
     /// (the doc-ahead-of-file window the intent journal covers).
     #[cfg(test)]
     crdt_fault_after_doc_save: bool,
+    /// observability counters for the current sync session (the agent
+    /// takes them at session end): notes whose CRDT state had to be
+    /// re-bootstrapped from the file, and refused writer-id collisions.
+    rebootstraps: usize,
+    crdt_collisions: usize,
 }
 
 /// intent journal entry: the CRDT doc was persisted AHEAD of the
@@ -129,6 +134,8 @@ impl Vault {
             conflicts,
             manifest,
             manifest_dirty: 0,
+            rebootstraps: 0,
+            crdt_collisions: 0,
             #[cfg(test)]
             crdt_fault_after_doc_save: false,
         };
@@ -138,6 +145,16 @@ impl Vault {
         let _ = v.prune_trash();
         v.migrate_assets_dir();
         Ok(v)
+    }
+
+    /// Read and reset the observability counters of the finished sync
+    /// session (the agent calls it in the same place it flushes the
+    /// manifest).
+    pub fn take_sync_counters(&mut self) -> (usize, usize) {
+        let (r, c) = (self.rebootstraps, self.crdt_collisions);
+        self.rebootstraps = 0;
+        self.crdt_collisions = 0;
+        (r, c)
     }
 
     /// persist the in-memory manifest if it has unflushed mutations.
@@ -1563,9 +1580,18 @@ impl Vault {
                         "CRDT state for {uuid} unreadable ({e}) — re-bootstrapping from the file"
                     );
                     let _ = std::fs::remove_file(&path);
+                    self.rebootstraps += 1;
                     crate::crdt::NoteDoc::bootstrap(&path, client, file_content).ok()?
                 }
             }
+        } else if self.manifest.notes.contains_key(uuid) {
+            // A known note with no state file: the state was lost (a crash,
+            // a partial copy). Rebuild the history from the file and count
+            // it for the sync report — the peer's full state heals it on a
+            // later exchange (the disjoint canonical adoption when the
+            // content matches).
+            self.rebootstraps += 1;
+            crate::crdt::NoteDoc::bootstrap(&path, client, file_content).ok()?
         } else {
             crate::crdt::NoteDoc::bootstrap(&path, client, file_content).ok()?
         };
@@ -1647,6 +1673,20 @@ impl Vault {
     /// the caller. The intent journal records that, so a crash in between
     /// is rolled FORWARD (file from doc) on the next open instead of being
     /// rolled back (doc to file) by `load_or_bootstrap_crdt`.
+    /// `apply_remote` with collision accounting: a state that advances the
+    /// clock of our own session client (a writer-id collision) is refused
+    /// and counted for the sync report; the doc on disk stays as it was.
+    fn apply_remote_tracked(&mut self, doc: &mut crate::crdt::NoteDoc, state: &[u8]) -> bool {
+        match doc.apply_remote(state) {
+            Ok(r) if r.writer_id_collision => {
+                self.crdt_collisions += 1;
+                false
+            }
+            Ok(_) => true,
+            Err(_) => false,
+        }
+    }
+
     fn save_crdt(&mut self, uuid: &Uuid, doc: &crate::crdt::NoteDoc) {
         if let Err(e) = doc.save() {
             tracing::warn!("cannot persist CRDT state for {uuid}: {e}");
@@ -1714,9 +1754,18 @@ impl Vault {
     ) {
         // atomic write — a crash mid-write leaves the previous record
         // intact (a corrupt record is rejected by `read_shared`'s hash
-        // check anyway, but truncation would needlessly lose the base)
+        // check anyway, but truncation would needlessly lose the base).
+        // A FAILED write must not update the manifest: a manifest entry
+        // without its file is rejected on every read (hash mismatch) and
+        // would silently demote this peer's anchor to the stale seed.
         let p = self.crdt_shared_path(uuid, peer_id);
-        let _ = crate::fsutil::atomic_write(&p, content.as_bytes());
+        if let Err(e) = crate::fsutil::atomic_write(&p, content.as_bytes()) {
+            tracing::error!(
+                "cannot persist the shared record for {uuid} ({peer_id}): {e} — \
+                 the previous record stays authoritative"
+            );
+            return;
+        }
         if let Some(e) = self.manifest.notes.get_mut(uuid) {
             e.shared
                 .insert(peer_id.to_string(), crate::note::sha256_hex(content.as_bytes()));
@@ -1938,7 +1987,7 @@ impl Vault {
             }
             if winning {
                 if doc.shares_history(&their_sv) {
-                    if doc.apply_remote(state).is_ok() {
+                    if self.apply_remote_tracked(&mut doc, state) {
                         self.save_crdt(&u.uuid, &doc);
                         self.record_shared(&u.uuid, &u.hlc.device, theirs, &doc.state_vector_pairs());
                     }
@@ -2006,6 +2055,56 @@ impl Vault {
         // Shared histories: the CRDT guarantees convergence; the guard only
         // decides whether to let it through or ask the user.
         let our_sv = doc.state_vector_pairs();
+        // The descendant fast path (0.5.6), checked BEFORE any base lookup:
+        // our state vector is contained in the peer's — we hold NO unique
+        // ops, so the peer's history is a strict superset of ours and its
+        // text is the state our own ops already led to. Take it as-is: no
+        // base (stored or otherwise), no three-way, no clock comparison.
+        // This keeps a passive device quiet no matter how stale its base
+        // anchor got (a pre-0.5.4 shared record without a vector, a sync
+        // that died between the doc save and the shared-record write, a
+        // lost sidecar) — the history itself is the anchor.
+        // The peer's state must not advance the clock of OUR OWN client:
+        // if it does, the peer is another writer under our session id
+        // (a birthday collision, or a corrupt state) — the "their history
+        // is a superset of ours" premise below stops holding (their items
+        // under our id are not our items) and adopting their state would
+        // drop our edits. A well-behaved peer holds our client at exactly
+        // our clock (it received our latest state) or not at all.
+        let our_me = our_sv
+            .iter()
+            .find(|(c, _)| *c == client)
+            .map(|(_, k)| *k)
+            .unwrap_or(0);
+        let their_me = their_sv
+            .iter()
+            .find(|(c, _)| *c == client)
+            .map(|(_, k)| *k)
+            .unwrap_or(0);
+        if crate::crdt::sv_subset(&our_sv, &their_sv)
+            && their_me <= our_me
+            && !textually_equal(&my_content, theirs)
+        {
+            let applied = self.apply_remote_tracked(&mut doc, state);
+            if applied {
+                self.save_crdt(&u.uuid, &doc);
+                self.record_shared(
+                    &u.uuid,
+                    &u.hlc.device,
+                    theirs,
+                    &doc.state_vector_pairs(),
+                );
+            }
+            if winning {
+                // Adopt verbatim (their HLC is the newer coordinate; the
+                // Adopt branch writes the file and advances the base).
+                return Ok(Some(MergeOutcome::Adopt));
+            }
+            // We hold a newer HLC (e.g. after a merge) but no unique ops:
+            // their content is still the superset state — publish it under
+            // a fresh HLC that beats both, exactly like a clean merge.
+            return Ok(Some(MergeOutcome::Merged(theirs.to_string())));
+        }
         let Some(base) = self.crdt_base_for(u, &their_sv, their_seed_hash, &our_sv) else {
             // No verifiable base: the legacy path (its base sidecar +
             // verification + ask) decides.
@@ -2018,7 +2117,7 @@ impl Vault {
                 // Take it verbatim (the Adopt branch writes the file and
                 // advances the base to the peer's content) — the same
                 // outcome the legacy path reaches for ours == base.
-                if doc.apply_remote(state).is_ok() {
+                if self.apply_remote_tracked(&mut doc, state) {
                     self.save_crdt(&u.uuid, &doc);
                     self.record_shared(&u.uuid, &u.hlc.device, theirs, &doc.state_vector_pairs());
                 }
@@ -2039,7 +2138,7 @@ impl Vault {
             // both inserts), so correct the text to the shared content
             // deterministically — the same pattern as the Merged branch.
             // Both sides hold exactly this content: a verified shared base.
-            if doc.apply_remote(state).is_ok() {
+            if self.apply_remote_tracked(&mut doc, state) {
                 if doc.content() != theirs {
                     if let Err(e) = doc.set_content(theirs) {
                         tracing::warn!(
@@ -2078,7 +2177,17 @@ impl Vault {
                 // three-way collapses them — when the union differs from
                 // the three-way text only by duplicated lines, that text
                 // IS the deduplicated union, so take it.
-                let applied = doc.apply_remote(state).is_ok();
+                // A decode error leaves the doc untouched; a writer-id
+                // COLLISION has already integrated the peer's items into
+                // the in-memory doc, so its SV must not be recorded either
+                // (it would mix two histories under our own client id).
+                let (applied, collision) = match doc.apply_remote(state) {
+                    Ok(r) => (!r.writer_id_collision, r.writer_id_collision),
+                    Err(_) => (false, false),
+                };
+                if collision {
+                    self.crdt_collisions += 1;
+                }
                 if applied {
                     let dc = doc.content();
                     if dc != m && crate::crdt::is_dedup_of(&dc, &m) {
@@ -2096,9 +2205,12 @@ impl Vault {
                 self.write_base(&u.uuid, &base)?;
                 // Record what the doc ACTUALLY holds at this state (the
                 // union, or the deduplicated text) — never a side-local
-                // three-way variant.
+                // three-way variant. On a collision the doc was not
+                // persisted, so no new shared record is written either.
                 let merged = if applied { doc.content() } else { m };
-                self.record_shared(&u.uuid, &u.hlc.device, &merged, &doc.state_vector_pairs());
+                if !collision {
+                    self.record_shared(&u.uuid, &u.hlc.device, &merged, &doc.state_vector_pairs());
+                }
                 Ok(Some(MergeOutcome::Merged(merged)))
             }
             crate::threeway::Merge::Conflict => {
@@ -4565,5 +4677,194 @@ mod tests {
             .map(|d| d.count())
             .unwrap_or(0);
         assert_eq!(sidecars, 0, "no orphaned sidecar left behind");
+    }
+
+    #[test]
+    fn stale_base_anchor_does_not_conflict_when_we_hold_no_unique_ops() {
+        // Regression (the field incident): a passive device holds the
+        // peer's LATEST content, but its base anchor is STALE (a shared
+        // record whose state vector was lost — a pre-0.5.4 record, or a
+        // sync that died between the doc save and the shared-record
+        // write). It holds NO unique ops, so the peer's newer history is
+        // a strict superset of its own: adopt it as-is. Previously the
+        // three-way ran against the stale seed and every peer edit on a
+        // line touched since the anchor became a spurious conflict
+        // (two peer edits -> two conflicts on a device that never wrote).
+        let (mut a, ga) = mk_vault();
+        let s = a.write("n.md", "l1\nl2\nl3").unwrap();
+        let (mut b, _gb) = mk_vault();
+
+        // one exchange: b (unknown to the note) adopts a's full state
+        let ca = std::fs::read_to_string(ga.0.join("n.md")).unwrap();
+        let mut ua = s.to_update(Some(ca));
+        ua.crdt = a.crdt_full_state(&s.uuid);
+        b.apply_update(&ua, "a").unwrap();
+
+        // a edits line 3 (a long session); b adopts it cleanly
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        a.write("n.md", "l1\nl2\nL3a").unwrap();
+        let sa = a.get(&s.uuid).unwrap();
+        let ca = std::fs::read_to_string(ga.0.join("n.md")).unwrap();
+        let mut ua = sa.to_update(Some(ca));
+        ua.crdt = a.crdt_full_state(&s.uuid);
+        b.apply_update(&ua, "a").unwrap();
+        assert!(
+            std::fs::read_to_string(_gb.0.join("n.md"))
+                .unwrap()
+                .contains("L3a")
+        );
+        assert!(b.conflicts().is_empty());
+
+        // stale b's anchor: the shared record loses its state vector
+        // (crdt_base_for now falls back to the ORIGINAL seed — the
+        // bootstrap content "l1\nl2\nl3", not b's current file)
+        let dev_a = a.index.device.as_ref().unwrap().id.clone();
+        b.manifest
+            .notes
+            .get_mut(&s.uuid)
+            .unwrap()
+            .shared_sv
+            .remove(&dev_a);
+        b.manifest_mutated();
+
+        // a edits the SAME line again; b holds no unique ops -> adopt
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        a.write("n.md", "l1\nl2\nL3b").unwrap();
+        let sa = a.get(&s.uuid).unwrap();
+        let ca = std::fs::read_to_string(ga.0.join("n.md")).unwrap();
+        let mut ua = sa.to_update(Some(ca));
+        ua.crdt = a.crdt_full_state(&s.uuid);
+        b.apply_update(&ua, "a").unwrap();
+        assert!(
+            b.conflicts().is_empty(),
+            "a device with no unique ops must not conflict: {:?}",
+            b.conflicts()
+        );
+        assert!(
+            std::fs::read_to_string(_gb.0.join("n.md"))
+                .unwrap()
+                .contains("L3b")
+        );
+
+        // and the next edit of the session: still no second conflict
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        a.write("n.md", "l1\nl2\nL3c").unwrap();
+        let sa = a.get(&s.uuid).unwrap();
+        let ca = std::fs::read_to_string(ga.0.join("n.md")).unwrap();
+        let mut ua = sa.to_update(Some(ca));
+        ua.crdt = a.crdt_full_state(&s.uuid);
+        b.apply_update(&ua, "a").unwrap();
+        assert_eq!(
+            b.conflicts().len(),
+            0,
+            "every version must not pile up a new conflict"
+        );
+        assert!(
+            std::fs::read_to_string(_gb.0.join("n.md"))
+                .unwrap()
+                .contains("L3c")
+        );
+    }
+
+    #[test]
+    fn colliding_peer_state_is_not_persisted_and_our_edits_survive() {
+        // A well-behaved peer cannot send items under OUR session client id
+        // — the only sources are another session that drew the same random
+        // 32-bit id (birthday collision) or a corrupt state. When such a
+        // state arrives on the MERGE path (both sides diverged, the doc is
+        // KEPT, not replaced), integrating it mixes two histories under one
+        // writer: same (client, clock) items resolve to the first-integrated
+        // one and edits are dropped silently. The three-way content decision
+        // still stands (it is derived from the FILES, not the doc), but the
+        // colliding STATE must never be persisted or recorded as shared —
+        // otherwise the corruption is durable and re-broadcast to every
+        // other peer.
+        let (mut a, ga) = mk_vault();
+        let s = a.write("n.md", "l1\nl2\nl3").unwrap();
+        let (mut b, _gb) = mk_vault();
+
+        // shared CRDT history: b adopts a's state
+        let ca = std::fs::read_to_string(ga.0.join("n.md")).unwrap();
+        let mut ua = s.to_update(Some(ca));
+        ua.crdt = a.crdt_full_state(&s.uuid);
+        b.apply_update(&ua, "a").unwrap();
+
+        // both sides diverge: a appends A4, b rewrites line 2
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        a.write("n.md", "l1\nl2\nl3\nA4").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        b.write("n.md", "l1\nL2b\nl3").unwrap();
+
+        let sa = a.get(&s.uuid).unwrap();
+        let a_state = a.crdt_full_state(&s.uuid).unwrap();
+        let client_b = b.crdt_client();
+        let before_state = b.crdt_full_state(&s.uuid).unwrap();
+        let before_sv = b.manifest.notes.get(&s.uuid).unwrap().sv.clone();
+
+        // forge what a birthday-colliding session would send: items under
+        // b's OWN client id (a long text so their clock passes b's), plus
+        // a's history
+        let extra: String = (0..50).map(|i| format!("EXTRA{}\n", i)).collect();
+        let fake_dir = tmpdir();
+        let fake_path = fake_dir.join("fake.crdt");
+        let mut fake =
+            crate::crdt::NoteDoc::bootstrap(&fake_path, client_b, &extra).unwrap();
+        fake.apply_remote(&a_state).unwrap();
+        let forged = fake.full_state();
+        let forged_text = fake.content();
+
+        // b applies it: b's HLC is newer (!winning), both diverged -> the
+        // merge path keeps b's doc (unlike a full adopt, which is safe by
+        // construction: it replaces the history under a fresh client)
+        let mut ua = sa.to_update(Some(forged_text.clone()));
+        ua.crdt = Some(forged);
+        b.apply_update(&ua, "a").unwrap();
+
+        // the content decision stands: the three-way combines everything —
+        // b's edit, a's edit, and the peer's lines; nothing is dropped
+        let file = std::fs::read_to_string(_gb.0.join("n.md")).unwrap();
+        assert!(file.contains("L2b"), "b's edit must survive: {file}");
+        assert!(file.contains("A4"), "a's edit must survive: {file}");
+        assert!(file.contains("EXTRA49"), "the peer's lines must be present: {file}");
+        // the colliding state was NOT persisted: the doc on disk is the
+        // pre-update one, and the manifest SV did not advance our client
+        let after_state = b.crdt_full_state(&s.uuid).unwrap();
+        assert_eq!(
+            before_state, after_state,
+            "the colliding state must not be persisted to the doc"
+        );
+        let e = b.manifest.notes.get(&s.uuid).unwrap();
+        assert_eq!(
+            e.sv, before_sv,
+            "the manifest SV must not change: a colliding state was not applied"
+        );
+    }
+
+    #[test]
+    fn record_shared_write_failure_keeps_manifest_consistent() {
+        // A failed shared-record write must not leave the manifest claiming
+        // a record the file does not hold: read_shared would then reject it
+        // on every sync (hash mismatch) and crdt_base_for would fall back
+        // to the stale seed — a silent, permanent anchor degradation.
+        let (mut a, ga) = mk_vault();
+        let s = a.write("n.md", "l1\nl2").unwrap();
+        let (mut b, _gb) = mk_vault();
+        let ca = std::fs::read_to_string(ga.0.join("n.md")).unwrap();
+        let mut ua = s.to_update(Some(ca));
+        ua.crdt = a.crdt_full_state(&s.uuid);
+        b.apply_update(&ua, "a").unwrap();
+        let dev_a = a.index.device.as_ref().unwrap().id.clone();
+        let before = b.manifest.notes.get(&s.uuid).unwrap().shared.clone();
+        assert!(!before.is_empty(), "precondition: a shared record exists");
+        // make the record path unwritable: a directory in the way
+        let p = b.crdt_shared_path(&s.uuid, &dev_a);
+        std::fs::remove_file(&p).unwrap();
+        std::fs::create_dir_all(&p).unwrap();
+        b.record_shared(&s.uuid, &dev_a, "NEW CONTENT", &[]);
+        let after = b.manifest.notes.get(&s.uuid).unwrap().shared.clone();
+        assert_eq!(
+            before, after,
+            "a failed record write must not update the manifest"
+        );
     }
 }

@@ -47,11 +47,20 @@ conflict).
   sessions over ~2 years the odds that some pair shares an id are ~0.5%,
   and a shared id between two sessions that edited the same note can
   silently drop an edit (0.5.5).
-- A collision is no longer fully silent: a peer update that advances the
+- A collision is no longer silent: a peer update that advances the
   state-vector clock of OUR OWN session id (impossible for a well-behaved
   peer) is reported (`RemoteApply.writer_id_collision`) and logged at ERROR
   level, on the apply path and the adopt path; the device that integrates
   the other side's items as new always notices (0.5.5).
+- And it is REFUSED, not just reported: the colliding state is treated as
+  an apply failure — the doc on disk is left as it was, no shared record is
+  written with the mixed state (so the corruption is never persisted or
+  re-broadcast), while the content decision still stands (it is derived
+  from the files, never from the doc). A full adopt was already safe by
+  construction: it rebuilds the history under a freshly rotated client, so
+  the peer's items under the shared id simply become "another writer's"
+  history (0.5.6). Refusals are counted per session
+  (`SyncReport.crdt_collisions`).
 
 ## G2 — Verified merge bases (I1, I2)
 
@@ -90,6 +99,22 @@ extended to the CRDT layer):
 - The recorded shared content is always what the doc actually holds at
   the recorded state (union or deduplicated text), never a side-local
   three-way variant (0.5.4).
+- Stored anchors are FALLBACKS, not the primary: when our state vector is
+  contained in the peer's (we hold no unique ops) AND the peer's state does
+  not advance the clock of our own client (it is not another writer under
+  our session id — the collision case, where the "superset" premise stops
+  holding), the peer's version is a strict superset of our history and is
+  adopted as-is BEFORE any base lookup — no shared record, no seed, no
+  sidecar, no clock comparison. A stale or missing anchor (a pre-0.5.4
+  record without a vector, a sync that died between the doc save and the
+  shared-record write, a lost sidecar) can therefore no longer turn a
+  passive device into a conflict machine: the field incident where one
+  device's long editing session produced a conflict on the idle device for
+  every version (0.5.6).
+- A failed shared-record write never desynchronizes the manifest: the
+  manifest entry is written only after the file write succeeds, so a
+  manifest entry without its file (rejected on every read, demoting the
+  anchor to the stale seed permanently) cannot occur (0.5.6).
 
 ## G3 — Deletion safety (I2)
 

@@ -25,6 +25,18 @@ pub struct SyncReport {
     pub skipped: usize,
     /// Media files stored on this side because the peer sent them.
     pub assets: usize,
+    /// The peer does not speak the CRDT state-vector protocol (a pre-0.5.3
+    /// app): the session ran in whole-file mode, where merge decisions rest
+    /// on the stored base sidecars only (more conflicts possible).
+    pub peer_legacy: bool,
+    /// Notes whose CRDT state was missing or corrupt on this side and had
+    /// to be re-bootstrapped from the file (history rebuilt locally; the
+    /// peer's full state heals it on a later exchange).
+    pub rebootstraps: usize,
+    /// Peer states that carried items under OUR session client id (a
+    /// writer-id collision) and were refused — the history was not
+    /// persisted, the content decision stood.
+    pub crdt_collisions: usize,
 }
 
 /// A single Note frame must fit the transport's 64 MiB cap together with
@@ -401,6 +413,8 @@ where
     // flush the batched manifest at session end (a long session
     // already flushes every MANIFEST_FLUSH_EVERY mutations)
     vault.flush_manifest();
+    (report.rebootstraps, report.crdt_collisions) = vault.take_sync_counters();
+    report.peer_legacy = !peer_crdt;
     Ok(report)
 }
 
@@ -590,6 +604,8 @@ where
     // flush the batched manifest at session end (a long session
     // already flushes every MANIFEST_FLUSH_EVERY mutations)
     vault.flush_manifest();
+    (report.rebootstraps, report.crdt_collisions) = vault.take_sync_counters();
+    report.peer_legacy = !peer_crdt;
     Ok(report)
 }
 

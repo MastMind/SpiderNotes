@@ -59,6 +59,12 @@ export interface P2pSyncReport {
   skipped: number;
   /** Media files stored on this side from the peer (0 when none). */
   assets?: number;
+  /** The peer speaks no CRDT state vectors (pre-0.5.3 app): whole-file sync. */
+  peer_legacy?: boolean;
+  /** Note histories rebuilt locally (CRDT state was missing/corrupt). */
+  rebootstraps?: number;
+  /** Peer states carrying items under our own writer id, refused. */
+  crdt_collisions?: number;
 }
 
 export interface OpenResult {

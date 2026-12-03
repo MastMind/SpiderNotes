@@ -304,13 +304,18 @@ impl NoteDoc {
         }
         if clock > 0 {
             // a freshly drawn client id cannot appear in the peer's state
-            // unless another session drew the SAME id (birthday collision)
+            // unless another session drew the SAME id (birthday collision):
+            // the adopted doc would carry their items under OUR id and the
+            // real owner's later edits would resolve against them — reject
+            // the adoption, the caller degrades (content may still be
+            // taken, the history must not be)
             tracing::error!(
                 "CRDT writer-id collision at adopt: the adopted peer state already \
                  holds items under our freshly drawn client id {client_id} (clock \
                  {clock}) — two independent sessions drew the same random 32-bit id, \
                  edits on shared notes may have been lost"
             );
+            anyhow::bail!("CRDT writer-id collision at adopt (client {client_id})");
         }
         let d = Self {
             doc: d,
@@ -418,6 +423,8 @@ impl NoteDoc {
             writer_id_collision,
         })
     }
+
+
 
     /// Apply a local edit: diff `old` -> `new` into line-granularity causal
     /// ops. Concurrent edits in different regions merge cleanly on all

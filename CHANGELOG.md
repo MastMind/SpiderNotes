@@ -3,6 +3,70 @@
 All notable changes to SpiderNotes are documented here. The format is grouped
 by release; within a release, items are grouped by theme.
 
+## [0.5.6] — Passive devices no longer get spurious conflicts; writer-id collisions are refused, not just logged
+
+### A passive device adopts the peer's newer history instead of conflicting
+
+Field incident: one device edited a note for a long session while the other
+sat idle — and the idle device collected a conflict for EVERY edited
+version. Root cause: the merge base is a STORED artifact (the per-peer
+shared record, the seed, the base sidecar), and any of them can be stale or
+missing relative to the actual history — a pre-0.5.4 shared record carries
+no state vector, a sync that died between the CRDT doc save and the
+shared-record write leaves the record behind, a lost sidecar removes the
+anchor entirely. With a stale anchor, the three-way runs against the wrong
+ancestor, and every peer edit on a line touched since the anchor becomes a
+spurious conflict — even though the "diverged" device holds no unique ops
+at all.
+
+The fix anchors on the history itself: when our state vector is contained in
+the peer's (we hold no ops the peer lacks) AND the peer's state does not
+advance the clock of our own client (it is not another writer under our
+session id), the peer's version is a strict superset of our history and is
+adopted as-is — no stored base, no three-way, no clock comparison. This
+applies to encrypted notes too, without the key: a passive device simply
+takes the peer's newer ciphertext.
+
+### A writer-id collision is now refused, not just logged
+
+0.5.5 detected a peer state carrying items under OUR session client id
+(birthday collision or corrupt state) and logged it at ERROR — but the
+vault still integrated, persisted and re-broadcast the mixed state. Now the
+collision is treated as an apply failure: the doc on disk is left as it
+was, no shared record is written with the mixed state, and the content
+decision still stands (it is derived from the FILES — the three-way or the
+peer's text — never from the doc). A full ADOPT was already safe by
+construction (it rebuilds the history under a freshly rotated client);
+the merge path, which KEEPS the local doc, is where the mixing was real,
+and it is where the refusal matters. The sync report surfaces the count
+(`crdt_collisions`).
+
+### A failed shared-record write no longer desynchronizes the manifest
+
+The record's manifest entry was written unconditionally; when the file
+write failed, every later read rejected the record on the hash mismatch and
+the peer's anchor silently degraded to the stale seed — permanently. Now a
+failed write logs and keeps the PREVIOUS record authoritative.
+
+### Sync observability
+
+The sync log/report now records, per session: a `legacy peer` marker
+(the peer speaks no CRDT state vectors — whole-file mode, where merge
+decisions rest on the stored sidecars only), the number of note histories
+rebuilt locally (`rebootstraps` — the CRDT state file was missing or
+corrupt; the peer's full state heals it on a later exchange), and refused
+writer-id collisions.
+
+### Deferred (tracked, not shipped)
+
+- Plaintext-level merging of encrypted notes (0.5.5 rule stands: diverged
+  encrypted versions still conflict; the descendant fast path above already
+  removes the passive-device case, which was the incident).
+- A lossless line-containment fast path (`change_contained`) for
+  no/stale-base three-way conflicts: analysis showed it rarely fires
+  alongside an actual three-way conflict, and the no-base legacy variant is
+  unsafe without an anchor (it would resurrect peer-deleted lines).
+
 ## [0.5.5] — Review fixes: pinned yrs, detected writer-id collisions, honest collision odds, vault re-read on a poisoned lock
 
 ### yrs is pinned to the exact audited version

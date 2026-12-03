@@ -210,14 +210,23 @@ async fn sync_vault_with_peers(
             match res {
                 Ok(r) => {
                     st.put_vault(v);
-                    st.sync_log.record(
-                        "ok",
-                        &p.name,
-                        format!(
-                            "sent {}, applied {}, skipped {}, assets {}",
-                            r.sent, r.applied, r.skipped, r.assets
-                        ),
-                    );
+            let mut detail = format!(
+                "sent {}, applied {}, skipped {}, assets {}",
+                r.sent, r.applied, r.skipped, r.assets
+            );
+            if r.peer_legacy {
+                detail.push_str(", legacy peer (no CRDT — whole-file sync)");
+            }
+            if r.rebootstraps > 0 {
+                detail.push_str(&format!(", {} note history(ies) rebuilt", r.rebootstraps));
+            }
+            if r.crdt_collisions > 0 {
+                detail.push_str(&format!(
+                    ", {} writer-id collision(s) refused",
+                    r.crdt_collisions
+                ));
+            }
+            st.sync_log.record("ok", &p.name, detail);
                     record_new_conflicts(st, &p.name, &before_conflicts);
                     out.push(r);
                     break;
