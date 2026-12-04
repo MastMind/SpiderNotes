@@ -38,6 +38,12 @@ they sync directly between your devices.
   overwriting either side
 - **Restore previous version** (note context menu): the version replaced by
   a save, a merge or a sync is kept locally and can be brought back
+- **Linux: a crashed renderer restarts itself** — if the WebKit renderer
+  process dies (a system library bug leaves the window blank while the app
+  keeps running), the app detects it (crash signal + a 10 s responsiveness
+  watchdog) and reloads the page automatically; at most 3 restarts per
+  minute, after which it asks you to restart the app. The notes are never
+  affected
 - Robust sync for large vaults: the per-session payload is capped, so a big
   vault converges in chunks instead of timing out mid-transfer
 - Manual trust: nothing syncs until you compare device IDs and trust each

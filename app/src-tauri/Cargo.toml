@@ -31,3 +31,11 @@ dirs = { workspace = true }
 spidernotes-core = { path = "../../crates/core" }
 spidernotes-p2p = { path = "../../crates/p2p" }
 spidernotes-fgservice = { path = "../../plugins/fgservice" }
+
+# The renderer-crash guard reaches the WebKitGTK web view through
+# `tauri::Webview::with_webview` (the platform type must come from the SAME
+# webkit2gtk crate instance wry builds — cargo unifies the 2.0.x versions).
+# v2_34 = is_web_process_responsive (v2_20's web-process-terminated comes
+# with it); wry already enables v2_40, so this is a no-op in practice.
+[target.'cfg(any(target_os = "linux", target_os = "dragonfly", target_os = "freebsd", target_os = "netbsd", target_os = "openbsd"))'.dependencies]
+webkit2gtk = { version = "2.0", features = ["v2_34"] }

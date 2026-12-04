@@ -16,6 +16,7 @@ import type {
   SyncEvent,
   TagCount,
   TrustedDevice,
+  WebviewStatus,
 } from "./types";
 
 export const openVault = (path: string, p2pPort?: number) =>
@@ -117,6 +118,9 @@ export const serverSyncStatus = () => invoke<ServerSyncStatus>("server_sync_stat
 // lib.rs); the Rust side force-destroys the window after a timeout if
 // this never comes.
 export const forceClose = () => invoke<void>("force_close");
+/** Renderer-crash guard state (Linux): was the display auto-restarted, and
+ *  did the guard give up? Used to show a "recovered" note on (re)load. */
+export const webviewStatus = () => invoke<WebviewStatus>("webview_status");
 export const listConflicts = () =>
   invoke<Conflict[]>("list_conflicts");
 export const conflictContent = (id: string) =>

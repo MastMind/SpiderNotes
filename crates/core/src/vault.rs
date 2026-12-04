@@ -2106,8 +2106,25 @@ impl Vault {
                 return Ok(Some(MergeOutcome::Conflict));
             }
             let seed = self.read_seed(&u.uuid).unwrap();
-            return match crate::threeway::merge(&seed, &my_content, theirs) {
-                crate::threeway::Merge::Ok(m) => {
+            // The three-way merge is side-LOCAL: it orders same-position
+            // concurrent inserts "ours first" (threeway::merge), so the two
+            // sides compute DIFFERENT texts for the same (seed, ours,
+            // theirs) — and disjoint histories stay disjoint after the merge
+            // (no common client), so the next exchange would merge the two
+            // different texts against the same seed and DUPLICATE the
+            // concurrent lines on every round (unbounded growth). Both
+            // sides therefore compute BOTH orders and keep the
+            // lexicographically smaller text: the choice is identical on
+            // every device, the content converges in THIS exchange, and the
+            // histories converge on the next one (canonical adoption of the
+            // equal result). The Conflict verdict is symmetric
+            // (hunks_overlap is order-insensitive), so either order's
+            // verdict is the one both sides reach.
+            let ours_first = crate::threeway::merge(&seed, &my_content, theirs);
+            let theirs_first = crate::threeway::merge(&seed, theirs, &my_content);
+            return match (ours_first, theirs_first) {
+                (crate::threeway::Merge::Ok(a), crate::threeway::Merge::Ok(b)) => {
+                    let m = if a <= b { a } else { b };
                     // Content converges now; the histories converge on the
                     // next exchange (canonical adoption of the equal result).
                     if doc.set_content(&m).is_ok() {
@@ -2117,7 +2134,7 @@ impl Vault {
                     self.record_shared(&u.uuid, &u.hlc.device, &m, &doc.state_vector_pairs());
                     Ok(Some(MergeOutcome::Merged(m)))
                 }
-                crate::threeway::Merge::Conflict => {
+                _ => {
                     self.record_conflict_crdt(u, &p, theirs, state, peer_name);
                     Ok(Some(MergeOutcome::Conflict))
                 }

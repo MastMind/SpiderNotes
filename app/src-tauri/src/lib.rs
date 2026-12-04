@@ -3,6 +3,14 @@ mod media_server;
 mod server_sync;
 mod state;
 mod synclog;
+#[cfg(any(
+    target_os = "linux",
+    target_os = "dragonfly",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "openbsd"
+))]
+mod webkit_guard;
 
 use state::AppState;
 use std::time::Duration;
@@ -92,6 +100,17 @@ pub fn run() {
                     }
                 });
             }
+            // Linux/WebKitGTK: a dead WebKitWebProcess leaves a blank,
+            // frozen window (the backend stays alive). Watch the renderer
+            // and restart it — with an anti-loop for deterministic crashes.
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "dragonfly",
+                target_os = "freebsd",
+                target_os = "netbsd",
+                target_os = "openbsd"
+            ))]
+            webkit_guard::install(app.handle().clone());
             Ok(())
         })
         .plugin(tauri_plugin_dialog::init())
@@ -145,6 +164,7 @@ pub fn run() {
             commands::conflict_content,
             commands::resolve_conflict,
             commands::restore_previous_version,
+            commands::webview_status,
             commands::force_close
         ])
         .run(tauri::generate_context!())

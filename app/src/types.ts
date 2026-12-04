@@ -175,3 +175,13 @@ export interface SyncEvent {
   peer: string;
   detail: string;
 }
+
+/** State of the WebKit renderer-crash guard (Linux).
+ *  `last_reloaded_ms`: ms since the renderer was last auto-restarted
+ *  (0 = it never crashed in this app run). `gave_up`: the renderer kept
+ *  crashing and the guard stopped restarting it — the app must be restarted.
+ */
+export interface WebviewStatus {
+  last_reloaded_ms: number;
+  gave_up: boolean;
+}

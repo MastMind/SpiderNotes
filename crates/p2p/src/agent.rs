@@ -1963,6 +1963,73 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn independently_bootstrapped_vaults_converge_on_concurrent_appends() {
+        // Pre-0.5.3 shape: both devices hold the same note (same id, same
+        // content) without any CRDT state — the note predates the CRDT layer.
+        // Each device then appends a line offline: both bootstrap INDEPENDENT
+        // CRDT docs (disjoint histories) from the SAME seed. The disjoint
+        // branch three-way-merges against the seed, and that merge is
+        // side-LOCAL ("ours first" for same-position inserts) — the content
+        // must still agree after ONE exchange (the deterministic choice of
+        // merge order), the histories converge on the next (canonical
+        // adoption of the equal result), and every line appears exactly once.
+        let (env_a, mut a) = Env::new("djb-a");
+        let (env_b, mut b) = Env::new("djb-b");
+        a.write("n.md", "l1\nl2\nl3").unwrap();
+        // B gets the note as a plain file copy: same id, no CRDT state
+        std::fs::copy(env_a.dir.join("n.md"), env_b.dir.join("n.md")).unwrap();
+        b.scan_and_repair().unwrap();
+
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        a.write("n.md", "l1\nl2\nl3\nA-line").unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        b.write("n.md", "l1\nl2\nl3\nB-line").unwrap();
+
+        sync_pair(&mut a, &mut b).await;
+        // one exchange: the CONTENT must already agree on both sides
+        let ca = std::fs::read_to_string(env_a.dir.join("n.md")).unwrap();
+        let cb = std::fs::read_to_string(env_b.dir.join("n.md")).unwrap();
+        assert_eq!(
+            ca, cb,
+            "the disjoint merge must be deterministic: identical bytes after one exchange"
+        );
+        let body = body_of(&ca);
+        assert_eq!(
+            body.lines().filter(|l| *l == "A-line").count(),
+            1,
+            "A-line must appear exactly once: {body}"
+        );
+        assert_eq!(
+            body.lines().filter(|l| *l == "B-line").count(),
+            1,
+            "B-line must appear exactly once: {body}"
+        );
+        assert!(a.conflicts().is_empty() && b.conflicts().is_empty());
+
+        // second exchange: the histories converge (canonical adoption);
+        // the third must transfer nothing
+        sync_pair(&mut a, &mut b).await;
+        let (ra, rb, b) = sync_once(&mut a, &mut b).await;
+        let b = b;
+        assert_eq!(ra.sent, 0, "no note may re-send after the histories converged");
+        assert_eq!(rb.sent, 0, "no note may re-send after the histories converged");
+
+        // the CRDT doc must read exactly what its file holds (the content
+        // substrate invariant) on both sides
+        for (v, tag, dir) in [(&a, "A", &env_a.dir), (&b, "B", &env_b.dir)] {
+            let note = v.notes().into_iter().find(|s| s.path == "n.md").unwrap();
+            let state = v.crdt_full_state(&note.uuid).unwrap();
+            let doc = spidernotes_core::crdt::NoteDoc::from_state(1, &state)
+                .unwrap_or_else(|e| panic!("{tag}: cannot decode CRDT state: {e}"));
+            assert_eq!(
+                doc.content(),
+                std::fs::read_to_string(dir.join("n.md")).unwrap(),
+                "{tag}: the CRDT doc must read exactly what its file holds"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn forced_adopt_rotates_the_writer_id() {
         // (second half): a full-replacement adopt (the peer's forced
         // "keep ours" resolution) drops the adopter's ops; the adopter's

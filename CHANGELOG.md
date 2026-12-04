@@ -3,6 +3,84 @@
 All notable changes to SpiderNotes are documented here. The format is grouped
 by release; within a release, items are grouped by theme.
 
+## [0.5.8] — A crashed WebKit renderer restarts itself (Linux); independently bootstrapped copies of a note no longer duplicate lines; the Android APK is named and versioned 0.5.8
+
+### Linux: a crashed renderer process restarts automatically
+
+Field incident: the window froze on a blank page — the backend process was
+alive (all threads idle), but the WebKitWebProcess had died: a SIGABRT
+inside the system `libwebkit2gtk-4.1` (2.52.6-1), the failing check
+reproducible on a specific note (two core dumps a week apart, the same
+instruction; 33 cores from a month of such deaths). Nothing in the app
+noticed: the renderer is a separate process, and WebKitGTK leaves the
+window blank instead of recovering.
+
+The app now watches the renderer (`webkit_guard`, Linux only — Android
+runs a Chromium webview, Windows WebView2 and macOS Apple WebKit do not
+share this code path):
+
+- the `web-process-terminated` signal (Crashed / ExceededMemoryLimit)
+  restarts it immediately (`reload()` spawns a fresh web process);
+- a 10-second watchdog pings `is_web_process_responsive()` — a missed
+  signal and a process that hangs instead of dying are caught the same
+  way (skipped while the page has not loaded yet);
+- anti-loop: at most 3 restarts per 60 seconds — a deterministic crash
+  (a library bug triggered by a specific note) would otherwise
+  reload-crash forever; at the limit the guard gives up and a NATIVE
+  dialog (the webview is dead, a page toast cannot be shown) asks the
+  user to restart the app.
+
+The reloaded frontend queries `webview_status` and shows a dismissible
+banner: the display crashed and was restarted automatically, the notes
+are safe.
+
+### Independently bootstrapped copies of a note no longer duplicate lines
+
+A note that predates the CRDT layer (or whose history was lost on both
+sides) is bootstrapped independently on each device: disjoint histories
+with the SAME seed. When both devices then edit offline, the
+disjoint-history branch three-way-merged against the seed — and that
+merge is side-LOCAL (same-position concurrent inserts are ordered "ours
+first"), so the two sides computed DIFFERENT merge texts. The histories
+stay disjoint after the merge (no common client), so the next exchange
+merged the two different texts against the same seed — duplicating the
+concurrent lines on every round (4 copies of each line after 3 syncs;
+unbounded growth). Found by the v0.5.7 sync audit.
+
+Both sides now compute BOTH merge orders and keep the lexicographically
+smaller text: the choice is identical on every device, the content
+converges in ONE exchange, the histories converge on the next (the
+canonical adoption of the equal result). The conflict verdict is
+unchanged (the overlap test is symmetric). Regression test:
+`independently_bootstrapped_vaults_converge_on_concurrent_appends`.
+
+### The Android APK is named and versioned 0.5.8
+
+The version bump updated `Cargo.toml`, `Cargo.lock` and `app/package.json`
+but left `app/src-tauri/tauri.conf.json` at 0.5.7 — and the Android build
+takes its version from there: the first v0.5.8 release APK came out as
+`spidernotes-v0.5.7-universal-release.apk` with a 0.5.7
+versionName/versionCode, so a device that had the genuine 0.5.7 installed
+could refuse it as a same-version "update". The code in that APK was
+already the v0.5.8 one; only the version metadata was stale.
+
+### Deferred (tracked, not shipped)
+
+- The legacy whole-file `threeway()` path has the same side-local
+  merge-order asymmetry as the fixed disjoint branch — but it is
+  reachable only against pre-0.5.3 peers (no CRDT state vectors). A
+  0.5.8↔pre-0.5.3 mesh can still duplicate lines on concurrent edits of
+  an independently bootstrapped note; deferred because changing the
+  legacy path must not disturb the whole-file behavior older binaries
+  rely on.
+- A sync exchange still sends the FULL CRDT state of a changed note;
+  `encode_for(their_sv)` (a state-vector-scoped delta) exists in the CRDT
+  layer but is not wired into the sync path yet — a bandwidth
+  optimization, not a correctness issue.
+- A peer that cannot be connected to leaves no entry in
+  `.spidernotes/sync.log` (only the events of an actual session are
+  recorded).
+
 ## [0.5.7] — Saves no longer clobber concurrent edits: the editor's save merges against the version it loaded; when the merge is impossible, the app asks
 
 ### An editor save merges against the version the editor loaded

@@ -69,6 +69,18 @@ pub struct ServerSyncStatus {
     pub status: String,
 }
 
+/// WebKit renderer-guard state (Linux, see `webkit_guard`). `last_reloaded_ms`
+/// is the time since the renderer was last restarted (ms; 0 = it never
+/// crashed in this app run): the freshly reloaded frontend uses it to tell
+/// the user the display came back after a crash.
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct WebviewStatus {
+    pub last_reloaded_ms: u64,
+    /// The guard gave up (crash loop): the renderer is frozen and the app
+    /// must be restarted (a native dialog already told the user).
+    pub gave_up: bool,
+}
+
 #[derive(serde::Serialize)]
 pub struct Backlink {
     pub note: NoteSummary,
@@ -1722,6 +1734,32 @@ pub async fn sync_all(app: AppHandle) -> Result<Vec<P2pSyncReport>, String> {
     let peers = st.merged_peers();
     let out = sync_vault_with_peers(&st, &app, &st.vault, &peers).await;
     Ok(out)
+}
+
+/// The renderer-crash guard's state (a no-op off Linux, where the renderer
+/// is not WebKitGTK).
+#[tauri::command]
+pub fn webview_status() -> WebviewStatus {
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "dragonfly",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd"
+    ))]
+    {
+        crate::webkit_guard::status()
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "dragonfly",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd"
+    )))]
+    {
+        WebviewStatus::default()
+    }
 }
 
 /// Destroy the main window. The frontend calls this after flushing pending

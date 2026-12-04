@@ -70,6 +70,10 @@ export default function App() {
   // out-of-band (folder move / cloud client / antivirus); no tombstones
   // until the user confirms, so nothing is deleted on the peers yet
   const [massDisappeared, setMassDisappeared] = useState(0);
+  // Linux: the backend auto-restarts a crashed WebKit renderer. This page
+  // is the FRESH one after such a restart — the banner tells the user the
+  // display came back (and that the notes are intact).
+  const [webviewBanner, setWebviewBanner] = useState<string | null>(null);
   // rename dialog: the note being renamed + the new name being typed
   const [renamingUuid, setRenamingUuid] = useState<string | null>(null);
   const [renameName, setRenameName] = useState("");
@@ -471,6 +475,37 @@ export default function App() {
       void un2.then((f) => f());
     };
   }, [refresh, refreshOpenNote]);
+
+  // Linux: if the backend just restarted a crashed renderer, this fresh
+  // page should say so. The backend remembers the last restart's moment.
+  useEffect(() => {
+    let cancelled = false;
+    const hideLater = window.setTimeout(
+      () => !cancelled && setWebviewBanner(null),
+      15000
+    );
+    void (async () => {
+      try {
+        const s = await api.webviewStatus();
+        if (cancelled) return;
+        if (s.gave_up) {
+          setWebviewBanner(
+            "The display keeps crashing and could not be restarted — restart the app. Your notes are safe."
+          );
+        } else if (s.last_reloaded_ms > 0 && s.last_reloaded_ms < 60000) {
+          setWebviewBanner(
+            "The display crashed and was restarted automatically — your notes are safe."
+          );
+        }
+      } catch {
+        // not in a Tauri context; ignore
+      }
+    })();
+    return () => {
+      cancelled = true;
+      window.clearTimeout(hideLater);
+    };
+  }, []);
 
   // Apply the persisted advanced settings to the backend early, so the first
   // P2P start (on vault open) already uses the saved port / interval.
@@ -1613,6 +1648,19 @@ export default function App() {
             {showSidebar ? <ChevronLeftIcon /> : <ChevronRightIcon />}
           </button>
           <div className="main-content">
+            {webviewBanner && (
+              <div className="note-locked-banner">
+                <WarnIcon size={14} />
+                <span>{webviewBanner}</span>
+                <button
+                  className="icon-btn"
+                  title="Dismiss"
+                  onClick={() => setWebviewBanner(null)}
+                >
+                  Close
+                </button>
+              </div>
+            )}
             {massDisappeared > 0 && (
               <div className="note-locked-banner">
                 <WarnIcon size={14} />
