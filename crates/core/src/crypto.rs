@@ -75,9 +75,30 @@ pub struct EncryptedMeta {
     pub params: KdfParams,
 }
 
+/// 0.5.9: safe range for KDF cost. Beyond these, key derivation is a DoS
+/// vector (memory: a 4-TiB pool makes the Rust allocator ABORT the whole
+/// app; iterations: a ~century-long derivation), below them it is a
+/// downgrade. The app's own defaults sit comfortably inside.
+pub const MAX_KDF_MEMORY_KIB: u32 = 4 * 1024 * 1024; // 4 GiB
+pub const MAX_KDF_ITERATIONS: u32 = 16;
+pub const MAX_KDF_PARALLELISM: u32 = 16;
+pub const MIN_KDF_MEMORY_KIB: u32 = 1024; // 1 MiB
+
+/// Clamp KDF cost params into the safe range (see `MAX_KDF_MEMORY_KIB`).
+pub fn clamped_params(p: &KdfParams) -> KdfParams {
+    KdfParams {
+        memory_kib: p.memory_kib.clamp(MIN_KDF_MEMORY_KIB, MAX_KDF_MEMORY_KIB),
+        iterations: p.iterations.clamp(1, MAX_KDF_ITERATIONS),
+        parallelism: p.parallelism.clamp(1, MAX_KDF_PARALLELISM),
+    }
+}
+
 /// Derive the 256-bit key from the password (Argon2id, V0x13).
+/// 0.5.9: the cost params are clamped before reaching argon2 — a direct
+/// caller cannot trigger a terabyte allocation or a century-long run.
 pub fn derive_key(password: &str, salt: &[u8], params: &KdfParams) -> Result<[u8; 32]> {
     use argon2::{password_hash::SaltString, Algorithm, Argon2, Params, PasswordHasher, Version};
+    let params = clamped_params(params);
     let salt = SaltString::encode_b64(salt).map_err(|e| anyhow::anyhow!("bad salt: {e}"))?;
     // output_len None = default 32 bytes
     let p = Params::new(params.memory_kib, params.iterations, params.parallelism, None)
@@ -125,16 +146,14 @@ pub fn parse_meta(content: &str) -> Result<EncryptedMeta> {
     let salt = base64::engine::general_purpose::STANDARD
         .decode(&salt_b64)
         .map_err(|e| anyhow::anyhow!("bad salt encoding: {e}"))?;
-    // tolerant of missing/unknown params: fall back to defaults
-    let parse_param = |key: &str, default: u32| {
-        fm_value(content, key).and_then(|v| v.parse().ok()).unwrap_or(default)
-    };
-    let def = KdfParams::default();
-    let params = KdfParams {
-        memory_kib: parse_param(KDF_MEMORY_KEY, def.memory_kib),
-        iterations: parse_param(KDF_ITER_KEY, def.iterations),
-        parallelism: parse_param(KDF_PAR_KEY, def.parallelism),
-    };
+    // 0.5.9: the KDF COST params in the frontmatter are NOT trusted input —
+    // a peer (or a corrupt file) could carry memory: 4294967295 (a ~4-TiB
+    // allocation that aborts the process) or iterations: 4G (a century-long
+    // derivation). The key is always derived with the app's FIXED defaults:
+    // every app-created note was encrypted with exactly those, so this
+    // changes nothing for legitimate notes. (derive_key clamps too — the
+    // second line of defense for direct callers.)
+    let params = KdfParams::default();
     Ok(EncryptedMeta {
         title: fm_value(content, TITLE_KEY).unwrap_or_default(),
         salt,
@@ -293,5 +312,77 @@ mod tests {
         assert_eq!(frontmatter::extract_id(&with_id), Some("abc-123".into()));
         assert!(frontmatter::is_encrypted(&with_id));
         assert_eq!(extract_title(&with_id), Some("T".into()));
+    }
+
+    // --- 0.5.9: H3 — frontmatter KDF cost params are untrusted input ---
+    // A peer (or a corrupt file) can carry extreme KDF cost params:
+    // memory 4294967295 KiB (~4 TiB allocation → the Rust allocator ABORTS
+    // the whole app), iterations 4G (a ~century-long derivation), or a
+    // 16-KiB pool (downgrade). The cost params must never reach argon2 as
+    // written: the key is derived with the app's FIXED defaults (every
+    // app-created note uses exactly those, so legitimate notes are
+    // unaffected), and derive_key itself clamps defensively.
+
+    fn with_kdf_params(file: &str, memory: &str, iterations: &str) -> String {
+        file.replacen(
+            &format!("{KDF_MEMORY_KEY}: 65536"),
+            &format!("{KDF_MEMORY_KEY}: {memory}"),
+            1,
+        )
+        .replacen(
+            &format!("{KDF_ITER_KEY}: 3"),
+            &format!("{KDF_ITER_KEY}: {iterations}"),
+            1,
+        )
+    }
+
+    #[test]
+    fn frontmatter_kdf_params_are_ignored() {
+        let (file, _) = create("# T\n\nx", "T", "pw").unwrap();
+        let evil = with_kdf_params(&file, "4294967295", "4294967295");
+        let meta = parse_meta(&evil).unwrap();
+        assert_eq!(
+            meta.params,
+            KdfParams::default(),
+            "frontmatter KDF cost params must be ignored (fixed defaults)"
+        );
+        let small = with_kdf_params(&file, "16", "1");
+        assert_eq!(
+            parse_meta(&small).unwrap().params,
+            KdfParams::default(),
+            "a downgrade attempt (16 KiB pool) must be ignored too"
+        );
+    }
+
+    #[test]
+    fn derive_key_clamps_extreme_params() {
+        // second line of defense: even a direct caller passing extreme
+        // params cannot make argon2 allocate terabytes or run for years
+        let huge = KdfParams {
+            memory_kib: u32::MAX,
+            iterations: u32::MAX,
+            parallelism: u32::MAX,
+        };
+        let clamped = clamped_params(&huge);
+        assert_eq!(clamped.memory_kib, MAX_KDF_MEMORY_KIB);
+        assert_eq!(clamped.iterations, MAX_KDF_ITERATIONS);
+        assert_eq!(clamped.parallelism, MAX_KDF_PARALLELISM);
+        let tiny = KdfParams { memory_kib: 0, iterations: 0, parallelism: 0 };
+        let clamped = clamped_params(&tiny);
+        assert_eq!(clamped.memory_kib, MIN_KDF_MEMORY_KIB);
+        assert_eq!(clamped.iterations, 1);
+        assert_eq!(clamped.parallelism, 1);
+    }
+
+    #[test]
+    fn malicious_kdf_params_cannot_abort_the_app() {
+        // the end-to-end red test: unlocking a note that carries
+        // memory: 4294967295 used to allocate ~4 TiB and ABORT the process
+        // (Rust allocator OOM). With the params ignored the note opens
+        // normally — it was created with the same fixed defaults.
+        let (file, _) = create("# T\n\nx", "T", "pw").unwrap();
+        let evil = with_kdf_params(&file, "4294967295", "4294967295");
+        let (plain, _) = unlock(&evil, "pw").expect("must open, params ignored");
+        assert_eq!(plain, "# T\n\nx");
     }
 }

@@ -92,9 +92,7 @@ impl PeerNames {
         };
         let raw = serde_json::to_string_pretty(&g.names)?;
         // atomic + durable: a truncated list would lose the renamed peers
-        let mut tmp = path.as_os_str().to_os_string();
-        tmp.push(format!(".tmp-{}", std::process::id()));
-        let tmp = std::path::PathBuf::from(tmp);
+        let tmp = crate::fsutil::random_tmp_name(path);
         crate::fsutil::create_synced(&tmp, raw.as_bytes())?;
         #[cfg(unix)]
         {

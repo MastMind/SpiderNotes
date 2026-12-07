@@ -18,6 +18,12 @@ use anyhow::{bail, Context, Result};
 /// A `moov` box bigger than this is rejected instead of buffered.
 const MAX_MOOV: u64 = 256 * 1024 * 1024;
 
+/// 0.5.9 (L2): the maximum box-tree depth `patch_offsets` will walk. A
+/// malicious MP4 can nest container boxes (each as small as 8 bytes) to a
+/// depth of ~33M under the moov cap — an unbounded recursion would overflow
+/// the stack. Real MP4s nest at most a handful of levels deep.
+const MAX_BOX_DEPTH: u32 = 32;
+
 #[derive(Clone, Copy)]
 struct TopBox {
     ty: [u8; 4],
@@ -67,8 +73,13 @@ fn child_offset(ty: &[u8; 4]) -> Option<usize> {
 }
 
 /// Add `delta` to every chunk offset (`stco` 32-bit, `co64` 64-bit) in the
-/// box tree stored in `data` (a region made of sibling boxes).
-fn patch_offsets(data: &mut [u8], delta: i64) {
+/// box tree stored in `data` (a region made of sibling boxes). `depth` is
+/// the current nesting level; a tree deeper than [`MAX_BOX_DEPTH`] is
+/// rejected (0.5.9 L2) instead of recursed into.
+fn patch_offsets(data: &mut [u8], delta: i64, depth: u32) -> Result<()> {
+    if depth > MAX_BOX_DEPTH {
+        bail!("mp4 box tree too deep (depth {depth}); refusing to rewrite");
+    }
     let mut i = 0usize;
     while i + 8 <= data.len() {
         let size32 = u32::from_be_bytes(data[i..i + 4].try_into().unwrap()) as i64;
@@ -118,13 +129,14 @@ fn patch_offsets(data: &mut [u8], delta: i64) {
                 if let Some(off) = child_offset(&ty) {
                     let cstart = i + off + if wide { 8 } else { 0 };
                     if cstart < end {
-                        patch_offsets(&mut data[cstart..end], delta);
+                        patch_offsets(&mut data[cstart..end], delta, depth + 1)?;
                     }
                 }
             }
         }
         i = end;
     }
+    Ok(())
 }
 
 fn copy_range(src: &mut File, dst: &mut File, start: u64, len: u64) -> io::Result<()> {
@@ -199,7 +211,7 @@ pub fn make_faststart(path: &Path) -> Result<Option<u64>> {
     file.seek(SeekFrom::Start(moov.start))?;
     let mut moov_bytes = vec![0u8; moov.len as usize];
     file.read_exact(&mut moov_bytes)?;
-    patch_offsets(&mut moov_bytes[8..], delta);
+    patch_offsets(&mut moov_bytes[8..], delta, 1)?;
 
     let tmp = path.with_extension("fs.tmp");
     {
@@ -328,6 +340,42 @@ mod tests {
         let f = d.join("a.bin");
         std::fs::write(&f, b"this is not an mp4 file at all").unwrap();
         assert_eq!(make_faststart(&f).unwrap(), None);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    // 0.5.9 (L2): a malicious MP4 can nest container boxes arbitrarily deep
+    // (each as small as 8 bytes) — with the 256 MiB moov cap that is ~33M
+    // levels of recursion, a guaranteed stack overflow. The box walk must be
+    // depth-capped: a too-deep tree is rejected and the file left UNCHANGED.
+    #[test]
+    fn faststart_rejects_deeply_nested_boxes() {
+        let d = tmpdir("deep");
+        let f = d.join("v.mp4");
+        // 40 nested `trak` containers around an 8-byte leaf: the walk reaches
+        // a depth well past the cap (each container is only 8 bytes, so the
+        // whole moov is a few hundred bytes — far under MAX_MOOV)
+        let mut inner = box_(b"stco", b"");
+        for _ in 0..40 {
+            inner = box_(b"trak", &inner);
+        }
+        let ftyp = box_(b"ftyp", b"isom\x02\x00\x00\x00isomiso2");
+        let mdat = box_(b"mdat", b"xyz");
+        let moov = box_(b"moov", &inner);
+        let mut file = Vec::new();
+        file.extend_from_slice(&ftyp);
+        file.extend_from_slice(&mdat);
+        file.extend_from_slice(&moov);
+        std::fs::write(&f, &file).unwrap();
+        let res = make_faststart(&f);
+        assert!(
+            res.is_err(),
+            "a too-deep box tree must be rejected, not recursed into: {res:?}"
+        );
+        assert_eq!(
+            std::fs::read(&f).unwrap(),
+            file,
+            "a rejected file must not be modified"
+        );
         let _ = std::fs::remove_dir_all(&d);
     }
 }

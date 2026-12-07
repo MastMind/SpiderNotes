@@ -3,6 +3,99 @@
 All notable changes to SpiderNotes are documented here. The format is grouped
 by release; within a release, items are grouped by theme.
 
+## [0.5.9] — Security hardening: a hostile peer can no longer escape the vault, poison the clock, lie about hashes, or fill the disk
+
+This release closes the fs-critical findings from the independent security
+audit. Threat model: a LAN/relay peer (A1) is untrusted, a paired peer (A2) is
+trusted but can be compromised. There are NO protocol changes — existing 0.5.x
+devices keep syncing; the hardening is in how peer-controlled input is
+validated and stored.
+
+### Peer-controlled paths can no longer escape the vault (C2, C3)
+
+A peer's `NoteUpdate.path` becomes a real file path (note writes, remote
+deletes, moves) and `hlc.device` becomes the shared-record key
+(`crdt/shared/<uuid>-<device>`). Both were used verbatim, so a trusted peer
+could write or delete arbitrary files (absolute path / `..`) or brick the
+vault (the index). They are now validated BEFORE any file operation — a
+violation rejects the whole update (no file op, no index entry, no clock
+absorption): paths must be vault-relative `.md` (no `..`/`.`, no absolute, no
+hidden reserved dirs, ≤4096 bytes) and device ids must be 16/64 lowercase hex.
+
+### A hostile HLC can no longer poison the clock (H4)
+
+`hlc.ms` was absorbed into the persisted device clock verbatim; a peer sending
+`u64::MAX` made every later local note a permanent LWW winner and propagated
+the poison to every peer syncing the affected note. Remote timestamps are now
+clamped to `now + 24h` on absorption (`Hlc::receive`), the one chokepoint
+every peer HLC passes through.
+
+### The declared content hash is verified, not trusted (M10, M9)
+
+- The index now stores the hash of the BYTES the peer sent (`body_hash`),
+  never the peer's declared hash. A mismatched declared hash used to be stored
+  as-is, letting the peer make a Noop match different content or collide a
+  "keep ours" suppression key. A mismatch is logged and the content wins.
+- `referenced_assets` no longer follows an absolute asset reference: a synced
+  note carrying `![x](.assets//<absolute path>)` used to read that file and
+  leak its sha256 to the peer (a hash oracle over the local filesystem).
+  Absolute / drive-letter / escaping references are rejected, with a
+  containment check as the backstop.
+
+### Bounded growth: a peer cannot fill the disk (M11, M12, H5, H7)
+
+- The conflict store is capped at 10 000 entries and 256 MiB of sidecar bytes;
+  past the budget a conflicting version is not stored (it stays on the peer).
+- The trash (30-day retention) is capped at 1 GiB; past the budget a deleted
+  file is removed without the retention net instead of growing forever via
+  create/delete cycles.
+- A CRDT update naming more than 10 000 clients is rejected before decode (a
+  64 MiB frame could carry ~12M of them and blow the sync state into hundreds
+  of MB — a permanent sync break).
+- Asset receive enforces the sender's budgets (24 MiB/file, 36 MiB/update), and
+  `same_version` now requires the peer to send content whose body hash matches
+  what we hold, not just the declared hash.
+
+### Filesystem hardening (M15, L1, L3, L2)
+
+- Durable writes use an unpredictable temp name (`path` + 16 random bytes) and
+  `O_EXCL` (`create_new`). The old predictable `.tmp-<pid>` name let a local
+  attacker pre-create it as a symlink and have the write follow it to a
+  sensitive file. Every writer (notes, index, conflicts, trust, identity,
+  assets, CRDT) shares the hardened path.
+- Note files (and snapshots) and trashed files are created `0600` — the
+  user's content is no longer group/world-readable.
+- The vault walk never follows a symlink (dir or file): a planted link to an
+  external directory no longer gets its `.md` files indexed and synced to
+  peers.
+- The MP4 faststart box walk is depth-capped (32). A malicious MP4 can nest
+  container boxes (each as small as 8 bytes) to ~33M levels under the 256 MiB
+  moov cap — an unbounded recursion, a guaranteed stack overflow. A too-deep
+  tree is rejected and the file left unchanged.
+
+### Relay server hardening (C4, H11, M13, M16)
+
+The relay treats every client as untrusted: per-IP auth rate limiting
+(10 failures / 60 s), a connection cap (128), an auth timeout (30 s) and an
+idle timeout (30 min), and bounded fan-out channels (cap 64, non-blocking send)
+so one hostile or stalled client cannot exhaust memory. `Join` validates the
+64-hex device id and caps room/name lengths (≤128). The relay secret resolves
+from `--secret` or the `SPIDERNOTES_SECRET` env. Full relay encryption (H9) and
+relay-side device-pubkey pinning (H8) are deferred to 0.6.0 (protocol changes).
+
+### Misc hardening (H3, H6)
+
+- Encrypted-note KDF cost parameters in the frontmatter are ignored (clamped to
+  sane bounds): a malicious note can no longer force an expensive KDF to DoS
+  the unlock, nor an absurdly cheap one to weaken it.
+- `local_refs` is a single O(n) forward pass; the old backward re-scan was
+  O(n²) on one long line with many `](` (a 64 MiB note = a multi-hour hang for
+  a hostile peer).
+
+An end-to-end adversarial harness (`core/tests/adversarial_peer.rs`) drives the
+public `apply_update_peer` surface with the audit's worst-case inputs and
+asserts the vault stays intact.
+
 ## [0.5.8] — A crashed WebKit renderer restarts itself (Linux); independently bootstrapped copies of a note no longer duplicate lines; the Android APK is named and versioned 0.5.8
 
 ### Linux: a crashed renderer process restarts automatically

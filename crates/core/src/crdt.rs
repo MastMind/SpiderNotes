@@ -87,6 +87,16 @@ fn decode_and_integrate(d: &Doc, bytes: &[u8]) -> Result<()> {
 /// bounds the delete-set range count by the remaining bytes (each range is
 /// at least two varints), which is the second allocation-bomb site.
 ///
+/// 0.5.9: the max number of distinct client ids a single update may
+/// carry. A valid payload can pack millions of them (a few bytes each —
+/// a 64-MiB frame holds ~12M); the decoder would accept them all and the
+/// state vector (one (client, clock) pair each) would blow the manifest
+/// and the sync state frames up into hundreds of MB — a permanent sync
+/// break. A real device sends 1-2 clients per update (its session writer
+/// id, at most a peer's alongside); above the cap the payload is foreign
+/// or hostile and is rejected (the caller degrades to the legacy path).
+const MAX_CRDT_CLIENTS_PER_UPDATE: u32 = 10_000;
+
 /// The walk mirrors `yrs::update::Update::decode` + `decode_block` +
 /// `ItemContent::decode` + `IdSet::decode` from yrs 0.21.3 byte-for-byte;
 /// it is bounded (every loop iteration consumes at least one byte), so a
@@ -94,6 +104,11 @@ fn decode_and_integrate(d: &Doc, bytes: &[u8]) -> Result<()> {
 fn validate_v1_update(data: &[u8]) -> Result<()> {
     let mut c = V1Cursor { data, pos: 0 };
     let clients = c.varint()?;
+    if clients > MAX_CRDT_CLIENTS_PER_UPDATE {
+        anyhow::bail!(
+            "v1 update carries {clients} clients; exceeds the {MAX_CRDT_CLIENTS_PER_UPDATE} cap"
+        );
+    }
     for _ in 0..clients {
         let blocks = c.varint()?;
         c.varint()?; // client id
@@ -124,6 +139,11 @@ fn validate_v1_update(data: &[u8]) -> Result<()> {
     }
     // delete set (IdSet)
     let clients = c.varint()?;
+    if clients > MAX_CRDT_CLIENTS_PER_UPDATE {
+        anyhow::bail!(
+            "v1 update delete set carries {clients} clients; exceeds the {MAX_CRDT_CLIENTS_PER_UPDATE} cap"
+        );
+    }
     for _ in 0..clients {
         c.varint()?; // client id
         let tag = c.varint()?;
@@ -652,9 +672,7 @@ impl Manifest {
             std::fs::create_dir_all(dir).with_context(|| format!("mkdir {}", dir.display()))?;
         }
         let raw = serde_json::to_string(self)?;
-        let mut tmp = p.as_os_str().to_os_string();
-        tmp.push(format!(".tmp-{}", std::process::id()));
-        let tmp = PathBuf::from(tmp);
+        let tmp = crate::fsutil::random_tmp_name(&p);
         crate::fsutil::create_synced(&tmp, raw.as_bytes())?;
         std::fs::rename(&tmp, &p)?;
         crate::fsutil::sync_dir(p.parent());
@@ -981,6 +999,66 @@ mod tests {
         for d in [&dir_a, &dir_b] {
             let _ = std::fs::remove_dir_all(d);
         }
+    }
+
+    // --- 0.5.9: H5 — the per-update client count is capped ---
+
+    fn varint(mut x: u32) -> Vec<u8> {
+        let mut out = Vec::new();
+        loop {
+            let b = (x & 0x7F) as u8;
+            x >>= 7;
+            if x == 0 {
+                out.push(b);
+                return out;
+            }
+            out.push(b | 0x80);
+        }
+    }
+
+    /// A hand-built VALID v1 update: `n` clients, each carrying one
+    /// single-char string item whose parent is the named root text
+    /// `"main"` (an ID-root parent would not integrate), then an empty
+    /// delete set. Mirrors yrs 0.21's wire format byte-for-byte (the same
+    /// layout `validate_v1_update` walks) and builds instantly — the
+    /// real-encoder route (merge into one doc) is O(n^2) in n.
+    fn payload_with_n_clients(n: u32) -> Vec<u8> {
+        let mut v = Vec::with_capacity(4 + n as usize * 12 + 1);
+        v.extend_from_slice(&varint(n));
+        for i in 1..=n {
+            v.push(1); // blocks_len = 1
+            v.extend_from_slice(&varint(i)); // client id
+            v.push(0); // first block clock
+            v.push(0x04); // info: string content, no origin/parent-sub flags
+            v.push(1); // parent info: NAMED reference
+            v.extend_from_slice(&varint(4)); // parent name length
+            v.extend_from_slice(b"main"); // parent name (root text)
+            v.push(1); // string content length
+            v.push(b'x');
+        }
+        v.push(0); // delete set: zero clients
+        v
+    }
+
+    #[test]
+    fn update_with_too_many_clients_is_rejected() {
+        // H5: a valid v1 payload can pack millions of client ids (a few
+        // bytes each — a 64-MiB frame holds ~12M of them). The decoder
+        // would accept them all and the state vector (one (client, clock)
+        // pair each) would blow the manifest and the sync state frames up
+        // into hundreds of MB — a permanent sync break. The per-update
+        // client count is capped; a real device sends 1-2 clients.
+        let ok = payload_with_n_clients(3);
+        let d = Doc::new();
+        decode_and_integrate(&d, &ok).unwrap();
+        assert_eq!(d.transact().state_vector().len(), 3, "sanity: small payloads still decode");
+
+        let evil = payload_with_n_clients(20_000);
+        let d2 = Doc::new();
+        assert!(
+            decode_and_integrate(&d2, &evil).is_err(),
+            "an update above the client cap must be rejected before decode"
+        );
     }
 
     #[test]

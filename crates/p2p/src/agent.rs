@@ -156,20 +156,49 @@ fn receive_assets(
     if !download_media || update.deleted {
         return Ok(0);
     }
+    // 0.5.9: `same_version` is VERIFIED by content, not declared. The old
+    // check compared the PEER-DECLARED hash to our summary hash — a peer
+    // that knows our hash (the summaries exchange tells it) could attach
+    // arbitrary files to our note. Now the peer must actually SEND the
+    // content, and its computed hash must equal the hash of the content
+    // WE hold: a peer that knows the hash but not the content cannot
+    // trigger this path. (Summary hashes are declarations propagated from
+    // the original writer — not recomputable from the file — so the
+    // content-vs-content comparison is the honest one.)
     let same_version = update
-        .hash
+        .content
         .as_deref()
-        .and_then(|h| {
+        .and_then(|theirs| {
             vault
-                .get(&update.uuid)
-                .map(|s| (s.hash == h).then_some(()))
+                .read(&update.uuid)
+                .ok()
+                .and_then(|n| {
+                    (spidernotes_core::note::body_hash(theirs)
+                        == spidernotes_core::note::body_hash(&n.content))
+                        .then_some(())
+                })
         })
         .is_some();
     if !applied && !same_version {
         return Ok(0); // this side holds a DIFFERENT, newer note — its assets, not theirs
     }
+    // 0.5.9: the receive side mirrors the SENDER's budget — a peer cannot
+    // force disk writes bigger than a legitimate note carries (24 MiB per
+    // file, 36 MiB per update). Base64 inflates 4/3, so the raw size is
+    // ~3/4 of the b64 length (checked before decoding, exact after).
     let mut stored = 0usize;
+    let mut total: u64 = 0;
     for b in blobs {
+        let est = (b.b64.len() as u64) * 3 / 4;
+        if est > MAX_ASSET_FILE || total + est > MAX_ASSET_TOTAL {
+            tracing::warn!(
+                "asset {} is too large to store ({} b64 bytes, {} stored so far); skipped",
+                b.path,
+                b.b64.len(),
+                total
+            );
+            continue;
+        }
         let data = match base64::engine::general_purpose::STANDARD.decode(&b.b64) {
             Ok(d) => d,
             Err(e) => {
@@ -177,6 +206,7 @@ fn receive_assets(
                 continue;
             }
         };
+        total += data.len() as u64;
         if let Err(e) = vault.write_asset(&b.path, &data) {
             tracing::warn!("cannot store asset {}: {e}", b.path);
             continue;
@@ -246,6 +276,12 @@ where
     .await?;
     let (peer_assets, peer_crdt, peer_device) = match Msg::decode(&ss.recv_frame().await?)? {
         Msg::HelloAck { device, name, hlc, assets, crdt } => {
+            // 0.5.9: the claimed device id must be a real id (64-hex) BEFORE
+            // it becomes the shared-record key (short_device_id below) — a
+            // non-conforming string is foreign input, not a device.
+            if !spidernotes_core::vault::is_valid_device_id(&device) {
+                anyhow::bail!("peer {name} sent an invalid device id {device:?} in HelloAck");
+            }
             warn_clock_skew(&name, &hlc);
             report.peer_name = name;
             (assets, crdt, device)
@@ -434,6 +470,14 @@ where
 
     let (peer_assets, peer_crdt, peer_device) = match Msg::decode(&ss.recv_frame().await?)? {
         Msg::Hello { device, name, hlc, assets, crdt } => {
+            // 0.5.9: validate the claimed id format BEFORE the trust check —
+            // the id becomes the shared-record key (short_device_id below),
+            // and a non-conforming string is foreign input, trusted or not.
+            if !spidernotes_core::vault::is_valid_device_id(&device) {
+                let msg = format!("device id {device:?} is not a valid device id");
+                let _ = ss.send_frame(&Msg::Error { message: msg }.encode()).await;
+                anyhow::bail!("rejected invalid device id {device:?}");
+            }
             warn_clock_skew(&name, &hlc);
             if !trust.is_trusted(&device) {
                 let msg = format!("device {device} is not trusted; approve it in settings first");
@@ -2111,5 +2155,219 @@ mod tests {
             );
             b = updated;
         }
+    }
+
+    // --- 0.5.9: the claimed device id must be a real id (64-hex), trusted
+    // or not — it becomes the shared-record key, and a non-conforming
+    // string is foreign input, not a device. ---
+
+    #[tokio::test]
+    async fn responder_rejects_nonhex_device_in_hello() {
+        let (_env_b, b) = Env::new("sec-hello-b");
+        let attacker = DeviceIdentity::generate("attacker").unwrap();
+        let identity_b = b.device().clone();
+        let pub_b = identity_b.x25519_public;
+        let mut b_clone = b.clone();
+        let listener = SyncListener::bind_ephemeral().await.unwrap();
+        let port = listener.port();
+        // the claimed (invalid) id IS in the trust list: the rejection must
+        // come from the FORMAT check, not the trust check
+        let trust_b = TrustStore::memory();
+        trust_b.add("evil-device", "attacker").unwrap();
+
+        let server_task = tokio::spawn(async move {
+            let stream = listener.accept().await.unwrap();
+            sync_responder(
+                stream,
+                &identity_b,
+                &mut b_clone,
+                &trust_b,
+                true,
+                DEFAULT_MAX_SESSION_PAYLOAD,
+            )
+            .await
+        });
+
+        let stream = tokio::net::TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], port)))
+            .await
+            .unwrap();
+        let mut ss = SecureStream::initiator(stream, &attacker, pub_b).await.unwrap();
+        ss.send_frame(
+            &Msg::Hello {
+                device: "evil-device".into(),
+                name: "attacker".into(),
+                hlc: spidernotes_core::Hlc::now("attacker"),
+                assets: true,
+                crdt: true,
+            }
+            .encode(),
+        )
+        .await
+        .unwrap();
+        // a quick reject is the point: a hang here means the invalid id got
+        // PAST the format check (and, being trusted, into the session)
+        let res = tokio::time::timeout(Duration::from_secs(10), server_task).await;
+        let joined = match res {
+            Ok(r) => r,
+            Err(_) => panic!("the responder did not reject quickly — the invalid device id passed the format check"),
+        };
+        let res = match joined {
+            Ok(r) => r,
+            Err(je) => panic!("responder task panicked: {je}"),
+        };
+        let err = res.unwrap_err().to_string();
+        assert!(
+            err.contains("invalid device id"),
+            "the responder must reject a non-hex device id by format, got: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn initiator_rejects_nonhex_device_in_helloack() {
+        let (_env_a, mut a) = Env::new("sec-hello-a");
+        let identity_a = a.device().clone();
+        // a mock responder: handshake, then a HelloAck claiming a non-hex id
+        let listener = SyncListener::bind_ephemeral().await.unwrap();
+        let port = listener.port();
+        let responder_identity = DeviceIdentity::generate("mock").unwrap();
+        let pub_m = responder_identity.x25519_public;
+        let mock = tokio::spawn(async move {
+            let stream = listener.accept().await.unwrap();
+            let mut ss = SecureStream::accept(stream, &responder_identity).await.unwrap();
+            // read the initiator's Hello (a real responder does), then reply
+            // with a HelloAck claiming a non-hex device id
+            let _ = ss.recv_frame().await;
+            ss.send_frame(
+                &Msg::HelloAck {
+                    device: "evil-device".into(),
+                    name: "mock".into(),
+                    hlc: spidernotes_core::Hlc::now("mock"),
+                    assets: true,
+                    crdt: true,
+                }
+                .encode(),
+            )
+            .await
+            .ok();
+        });
+
+        let stream = tokio::net::TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], port)))
+            .await
+            .unwrap();
+        let res = sync_initiator(
+            stream,
+            &identity_a,
+            pub_m,
+            &mut a,
+            true,
+            DEFAULT_MAX_SESSION_PAYLOAD,
+        )
+        .await;
+        let _ = mock.await;
+        let err = res.unwrap_err().to_string();
+        assert!(
+            err.contains("invalid device id"),
+            "the initiator must reject a non-hex device id by format, got: {err}"
+        );
+    }
+
+    // --- 0.5.9: H7 — the receive side mirrors the sender's asset budgets,
+    // and `same_version` is verified, not declared ---
+
+    fn update_with_assets(
+        s: &NoteSummary,
+        content: Option<String>,
+        blobs: Vec<AssetBlob>,
+    ) -> spidernotes_core::NoteUpdate {
+        spidernotes_core::NoteUpdate {
+            uuid: s.uuid,
+            path: s.path.clone(),
+            hlc: s.hlc.clone(),
+            hash: Some(s.hash.clone()),
+            deleted: false,
+            content,
+            assets: Some(blobs),
+            base_hash: None,
+            forced: false,
+            crdt: None,
+        }
+    }
+
+    #[test]
+    fn receive_assets_enforces_the_sender_budgets() {
+        // H7: the receive side must mirror the SENDER's budget — a peer
+        // cannot force disk writes bigger than a legitimate note carries
+        // (24 MiB per file, 36 MiB per update).
+        let (_env, mut v) = Env::new("asset-cap");
+        let s = v.write("n.md", "text\n").unwrap();
+
+        // one file over the per-file cap: decoded 30 MiB > 24 MiB
+        let big = vec![0u8; 30 * 1024 * 1024];
+        let big_b64 = base64::engine::general_purpose::STANDARD.encode(&big);
+        let u = update_with_assets(
+            &s,
+            None,
+            vec![AssetBlob {
+                path: ".assets/big.bin".into(),
+                b64: big_b64,
+            }],
+        );
+        let stored = receive_assets(&mut v, &u, true, true).unwrap();
+        assert_eq!(stored, 0, "an over-budget file must be skipped");
+        assert!(!v.root().join(".assets/big.bin").exists());
+
+        // two 20-MiB files: each under the per-file cap, the second pushes
+        // the total past 36 MiB
+        let mid = vec![1u8; 20 * 1024 * 1024];
+        let mid_b64 = base64::engine::general_purpose::STANDARD.encode(&mid);
+        let u = update_with_assets(
+            &s,
+            None,
+            vec![
+                AssetBlob { path: ".assets/one.bin".into(), b64: mid_b64.clone() },
+                AssetBlob { path: ".assets/two.bin".into(), b64: mid_b64 },
+            ],
+        );
+        let stored = receive_assets(&mut v, &u, true, true).unwrap();
+        assert_eq!(stored, 1, "only the first of the two fits the total budget");
+        assert!(v.root().join(".assets/one.bin").exists());
+        assert!(!v.root().join(".assets/two.bin").exists());
+    }
+
+    #[test]
+    fn same_version_requires_verified_content() {
+        // H7: `same_version` used to compare the PEER-DECLARED hash to our
+        // local hash — a peer that knows our summary hash (the summaries
+        // exchange tells it) could attach arbitrary files to our note. The
+        // declaration must be verified against the content actually sent.
+        let (_env, mut v) = Env::new("asset-samever");
+        let s = v.write("n.md", "hello\n").unwrap();
+        let file = std::fs::read_to_string(v.root().join("n.md")).unwrap();
+        let blob = || AssetBlob {
+            path: ".assets/inj.bin".into(),
+            b64: base64::engine::general_purpose::STANDARD.encode(b"injected"),
+        };
+
+        // (a) a contentless update claiming our hash: no store
+        let u = update_with_assets(&s, None, vec![blob()]);
+        assert_eq!(
+            receive_assets(&mut v, &u, false, true).unwrap(),
+            0,
+            "a contentless claim of our hash must not store assets"
+        );
+        // (b) content that does not hash to our version: no store
+        let u = update_with_assets(&s, Some(file.clone() + "evil\n"), vec![blob()]);
+        assert_eq!(
+            receive_assets(&mut v, &u, false, true).unwrap(),
+            0,
+            "mismatching content must not store assets"
+        );
+        // (c) the identical content (the media-disabled catch-up): stores
+        let u = update_with_assets(&s, Some(file.clone()), vec![blob()]);
+        assert_eq!(
+            receive_assets(&mut v, &u, false, true).unwrap(),
+            1,
+            "a verified same version stores the assets"
+        );
     }
 }

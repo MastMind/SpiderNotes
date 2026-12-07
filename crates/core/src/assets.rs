@@ -38,29 +38,22 @@ pub struct AssetReport {
 /// …), `//host` links, `#anchors` and empty sources are skipped, as is a
 /// bare `](` that is not preceded by `[`/`!`. Hand-rolled scan: the
 /// pattern is simple and the core has no regex dependency.
+///
+/// 0.5.9 (H6): a SINGLE forward pass. The old code re-scanned backward from
+/// every `](` to the line start — O(n^2) on one long line with many `](`
+/// (a 64-MiB note = a multi-hour hang for a hostile peer). `bracket_on_line`
+/// is exactly what that backward scan found: a `[` on the current line
+/// before the `](`. Extraction results are unchanged.
 pub fn local_refs(content: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let bytes = content.as_bytes();
+    let mut bracket_on_line = false;
     let mut i = 0usize;
     while i + 2 < bytes.len() {
         if bytes[i] == b']' && bytes[i + 1] == b'(' {
-            // a reference has a matching `[` before the `]` (for `![alt](src)`
-            // the char right before `]` is the alt text, so scan back); a
-            // line break ends the search — the `]` is not on this line's ref
-            let mut j = i;
-            let mut is_ref = false;
-            while j > 0 {
-                j -= 1;
-                match bytes[j] {
-                    b'[' => {
-                        is_ref = true;
-                        break;
-                    }
-                    b'\n' => break,
-                    _ => {}
-                }
-            }
-            if is_ref {
+            // a reference has a `[` on this line before the `]` (for
+            // `![alt](src)` that is the alt's opening bracket)
+            if bracket_on_line {
                 if let Some(end) = content[i + 2..].find(')') {
                     let inner = &content[i + 2..i + 2 + end];
                     // a real src never spans a line break: without this a
@@ -84,6 +77,11 @@ pub fn local_refs(content: &str) -> Vec<String> {
             }
             i += 2;
         } else {
+            match bytes[i] {
+                b'\n' => bracket_on_line = false,
+                b'[' => bracket_on_line = true,
+                _ => {}
+            }
             i += 1;
         }
     }
@@ -229,11 +227,24 @@ pub fn referenced_assets(root: &Path, content: &str) -> Vec<AssetRef> {
                 None => continue,
             },
         };
-        if rest.is_empty() || rest.split('/').any(|p| p == ".." || p == ".") {
+        // `rest` must be relative: a leading `/` (or a Windows drive letter)
+        // makes `Path::join` replace the base entirely, turning this into a
+        // read of any file on the system whose sha256 leaks to the peer
+        // (0.5.9 M9: `.assets//<absolute path>` in a synced note).
+        if rest.is_empty()
+            || rest.starts_with('/')
+            || rest.split('/').any(|p| p == ".." || p == ".")
+        {
             continue;
         }
         for dir in [".assets", "assets"] {
-            let abs = root.join(dir).join(rest);
+            let base = root.join(dir);
+            let abs = base.join(rest);
+            // backstop for any platform-specific absolute form (e.g. a
+            // drive-letter path on Windows) that the `/` check missed
+            if !abs.starts_with(&base) {
+                continue;
+            }
             if abs.is_file() {
                 if let Ok(data) = std::fs::read(&abs) {
                     let path = format!("{dir}/{rest}");
@@ -271,9 +282,7 @@ pub fn write(root: &Path, rel: &str, data: &[u8]) -> Result<()> {
     }
     // atomic + durable: a power loss mid-write must not leave a truncated
     // media file behind (the note would reference a broken file)
-    let mut tmp = abs.as_os_str().to_os_string();
-    tmp.push(format!(".tmp-{}", std::process::id()));
-    let tmp = std::path::PathBuf::from(tmp);
+    let tmp = crate::fsutil::random_tmp_name(&abs);
     crate::fsutil::create_synced(&tmp, data).with_context(|| format!("write {}", abs.display()))?;
     std::fs::rename(&tmp, &abs)?;
     crate::fsutil::sync_dir(abs.parent());
@@ -348,6 +357,25 @@ mod tests {
         assert!(is_local_src("C:\\pics\\a.png"));
         assert!(!is_local_src("https://x"));
         assert!(!is_local_src("mailto:a@b"));
+    }
+
+    // --- 0.5.9: H6 — the ref scan is linear, not O(n^2) per line ---
+
+    #[test]
+    fn local_refs_is_linear_on_hostile_lines() {
+        // H6: the old code re-scanned BACKWARD from every `](` to the line
+        // start — a single 1.5-MiB line with `](` every two bytes is
+        // O(n^2) (a hang; a 64-MiB note = a multi-hour hang). The scan
+        // must be linear in the input.
+        let line = "a](".repeat(1 << 19); // ~1.5 MiB, no '[' at all
+        let t0 = std::time::Instant::now();
+        let refs = local_refs(&line);
+        let took = t0.elapsed();
+        assert!(refs.is_empty(), "no '[' on the line: no references");
+        assert!(
+            took < std::time::Duration::from_secs(3),
+            "local_refs must be linear in the input (took {took:?})"
+        );
     }
 
     #[test]
@@ -436,6 +464,36 @@ mod tests {
                 AssetRef { path: "assets/legacy.gif".into(), hash: h(b"123") },
             ]
         );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn referenced_assets_cannot_escape_the_assets_dir() {
+        let d = tempdir("escape");
+        std::fs::create_dir_all(d.join(".assets")).unwrap();
+        std::fs::write(d.join(".assets/a.png"), b"12345").unwrap();
+        // a sensitive file OUTSIDE the vault. A malicious note body
+        // (synced from a peer) can reference it: `.assets//` + absolute
+        // path makes `rest` start with `/`, and `Path::join` with an
+        // absolute path replaces the base — the file gets read and its
+        // sha256 leaks into the summary's asset list (hash oracle).
+        let secret = d
+            .parent()
+            .unwrap()
+            .join(format!("sn-secret-{}", std::process::id()));
+        std::fs::write(&secret, b"top-secret").unwrap();
+        let secret_abs = secret.to_string_lossy().replace('\\', "/");
+        let h = |b: &[u8]| crate::note::sha256_hex(b);
+        let md = format!("# t\n![a](.assets/a.png)\n![evil](.assets//{secret_abs})\n");
+        let refs = referenced_assets(&d, &md);
+        // the legitimate reference still resolves
+        assert!(refs.iter().any(|r| r.path == ".assets/a.png"));
+        // the outside file must not leak: no entry with its hash
+        assert!(
+            !refs.iter().any(|r| r.hash == h(b"top-secret")),
+            "hash oracle: outside file hash leaked: {refs:?}"
+        );
+        let _ = std::fs::remove_file(&secret);
         let _ = std::fs::remove_dir_all(&d);
     }
 

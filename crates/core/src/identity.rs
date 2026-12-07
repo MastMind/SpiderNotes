@@ -141,9 +141,7 @@ impl DeviceIdentity {
         raw.push('\n');
         // atomic + durable: a lost/truncated identity file would change the
         // device id and break every existing pairing
-        let mut tmp = path.as_os_str().to_os_string();
-        tmp.push(format!(".tmp-{}", std::process::id()));
-        let tmp = std::path::PathBuf::from(tmp);
+        let tmp = crate::fsutil::random_tmp_name(&path);
         crate::fsutil::create_synced(&tmp, raw.as_bytes())?;
         #[cfg(unix)]
         {

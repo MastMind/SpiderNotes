@@ -12,6 +12,13 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
+/// 0.5.9 (M11): a peer can try to record unboundedly many conflicts (one per
+/// divergent version) with arbitrarily large sidecars. Both the entry count
+/// and the total sidecar bytes are capped so a hostile peer cannot fill the
+/// disk or bloat conflicts.json without bound.
+pub const MAX_CONFLICTS: usize = 10_000;
+pub const MAX_CONFLICT_BYTES: u64 = 256 * 1024 * 1024;
+
 /// A pending sync conflict.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Conflict {
@@ -109,6 +116,11 @@ impl ConflictStore {
     /// already rejected that version ("keep ours") — a peer re-sending the
     /// same version must not create duplicates or resurrect rejected ones.
     pub fn add(&mut self, c: Conflict) -> bool {
+        // 0.5.9 (M11): the entry-count cap is checked first (and is what
+        // bounds conflicts.json); a peer past the cap is rejected.
+        if self.items.len() >= MAX_CONFLICTS {
+            return false;
+        }
         let seen = |x: &Uuid, h: &str| x == &c.note_uuid && h == &c.their_hash;
         let dup = self.items.iter().any(|x| seen(&x.note_uuid, &x.their_hash))
             || self.suppressed.iter().any(|x| seen(&x.note_uuid, &x.their_hash));
@@ -117,6 +129,27 @@ impl ConflictStore {
         }
         self.items.push(c);
         true
+    }
+
+    /// Total bytes of the content sidecars on disk (`.md` + `.crdt`). Used
+    /// for the byte budget (M11); a peer cannot grow it past
+    /// [`MAX_CONFLICT_BYTES`].
+    pub fn sidecar_bytes(&self) -> u64 {
+        let dir = self.root.join(crate::index::Index::DIR).join("conflicts");
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            return 0;
+        };
+        rd.flatten()
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+            .map(|e| e.metadata().map(|m| m.len()).unwrap_or(0))
+            .sum()
+    }
+
+    /// Whether a new sidecar of `new_bytes` fits within `budget` given the
+    /// bytes already stored (M11). The cap is a parameter so tests can use a
+    /// small budget; `record_conflict` passes [`MAX_CONFLICT_BYTES`].
+    pub fn fits_sidecar(&self, new_bytes: usize, budget: u64) -> bool {
+        self.sidecar_bytes().saturating_add(new_bytes as u64) <= budget
     }
 
     /// Whether this peer version is already recorded — as a conflict or
@@ -241,7 +274,7 @@ impl ConflictStore {
         };
         let mut raw = serde_json::to_string_pretty(&f)?;
         raw.push('\n');
-        let tmp = p.with_extension("json.tmp");
+        let tmp = crate::fsutil::random_tmp_name(&p);
         crate::fsutil::create_synced(&tmp, raw.as_bytes())?;
         #[cfg(unix)]
         {
@@ -267,9 +300,7 @@ impl ConflictStore {
             std::fs::create_dir_all(dir)
                 .with_context(|| format!("mkdir {}", dir.display()))?;
         }
-        let mut tmp = p.as_os_str().to_os_string();
-        tmp.push(format!(".tmp-{}", std::process::id()));
-        let tmp = PathBuf::from(tmp);
+        let tmp = crate::fsutil::random_tmp_name(&p);
         crate::fsutil::create_synced(&tmp, state)?;
         #[cfg(unix)]
         {
@@ -300,9 +331,7 @@ impl ConflictStore {
                 .with_context(|| format!("mkdir {}", dir.display()))?;
         }
         // atomic + durable (P1-8): fsync'd temp file with 0600, then rename
-        let mut tmp = p.as_os_str().to_os_string();
-        tmp.push(format!(".tmp-{}", std::process::id()));
-        let tmp = PathBuf::from(tmp);
+        let tmp = crate::fsutil::random_tmp_name(&p);
         crate::fsutil::create_synced(&tmp, content.as_bytes())?;
         #[cfg(unix)]
         {
@@ -413,6 +442,44 @@ mod tests {
 
         // clearing for the note drops the record and the sidecar
         assert_eq!(s2.clear_for_note(&u), 1);
+    }
+
+    // 0.5.9 (M11): a peer can try to record unboundedly many conflicts (one
+    // per divergent version). The store must cap the entry count so the
+    // metadata (conflicts.json) and the sidecar count stay bounded.
+    #[test]
+    fn conflict_store_caps_entry_count() {
+        let t = T::new();
+        let mut s = ConflictStore::open(&t.0).unwrap();
+        // 10_000 is the cap (MAX_CONFLICTS); a peer may try more
+        let limit = 10_000usize;
+        let mut added = 0usize;
+        for i in 0..(limit + 100) {
+            if s.add(mk(&format!("c{i}"), Uuid::new_v4(), &format!("h{i}"))) {
+                added += 1;
+            }
+        }
+        assert_eq!(added, limit, "the conflict count must be capped");
+        assert_eq!(s.list().len(), limit);
+    }
+
+    // 0.5.9 (M11): the sidecar byte budget — a peer cannot grow the content
+    // sidecars past MAX_CONFLICT_BYTES. The gate uses a small budget here so
+    // the test is fast; record_conflict passes the real cap.
+    #[test]
+    fn conflict_sidecar_byte_budget() {
+        let t = T::new();
+        let s = ConflictStore::open(&t.0).unwrap();
+        assert_eq!(s.sidecar_bytes(), 0);
+        let chunk = "x".repeat(1024 * 1024); // 1 MiB
+        s.write_sidecar("a", &chunk).unwrap();
+        assert!(s.sidecar_bytes() >= chunk.len() as u64);
+        // a 1 MiB budget already spent by 1 MiB: one more byte does not fit
+        assert!(!s.fits_sidecar(1, chunk.len() as u64));
+        // the real cap: 1 MiB used leaves the rest of the 256 MiB budget
+        assert!(s.fits_sidecar(1, MAX_CONFLICT_BYTES));
+        // a single sidecar larger than the whole budget never fits
+        assert!(!s.fits_sidecar(MAX_CONFLICT_BYTES as usize + 1, MAX_CONFLICT_BYTES));
     }
 
     #[test]

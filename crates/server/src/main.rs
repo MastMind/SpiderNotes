@@ -66,8 +66,8 @@ fn main() -> anyhow::Result<()> {
         }
         i += 1;
     }
-    let secret = secret.unwrap_or_else(|| {
-        eprintln!("--secret is required (one shared secret for the whole server)");
+    let secret = resolve_secret(secret).unwrap_or_else(|| {
+        eprintln!("--secret is required (one shared secret for the whole server) — or set SPIDERNOTES_SECRET");
         usage();
         std::process::exit(2);
     });
@@ -98,6 +98,7 @@ fn usage() {
     eprintln!(
         "usage: spidernotes-server --secret SECRET [--host H] [--port P] [--ctrl HOST:PORT]"
     );
+    eprintln!("the secret may also come from the SPIDERNOTES_SECRET env var (the flag wins)");
     eprintln!("rooms are created by clients (same --room value = same group); empty rooms are deleted automatically");
 }
 
@@ -105,4 +106,30 @@ fn die(msg: &str) -> ! {
     eprintln!("{msg}");
     usage();
     std::process::exit(2);
+}
+
+/// The `--secret` flag wins; otherwise the `SPIDERNOTES_SECRET` env var.
+/// The env var keeps the secret out of `ps`/argv. Empty/whitespace is
+/// treated as absent.
+fn resolve_secret(flag: Option<String>) -> Option<String> {
+    flag.or_else(|| std::env::var("SPIDERNOTES_SECRET").ok())
+        .filter(|s| !s.trim().is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // one test, sequential steps: the env var is process-global and the
+    // test threads would race on it
+    #[test]
+    fn resolve_secret_precedence() {
+        std::env::set_var("SPIDERNOTES_SECRET", "env-secret");
+        assert_eq!(resolve_secret(Some("flag".into())).as_deref(), Some("flag"));
+        assert_eq!(resolve_secret(None).as_deref(), Some("env-secret"));
+        std::env::set_var("SPIDERNOTES_SECRET", "   ");
+        assert_eq!(resolve_secret(None), None, "a blank env secret is absent");
+        std::env::remove_var("SPIDERNOTES_SECRET");
+        assert_eq!(resolve_secret(None), None);
+    }
 }

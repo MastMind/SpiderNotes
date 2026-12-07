@@ -116,9 +116,7 @@ impl TrustStore {
         let mut raw = serde_json::to_string_pretty(&v)?;
         raw.push('\n');
         // atomic + durable: a lost/truncated trust list forces re-pairing
-        let mut tmp = path.as_os_str().to_os_string();
-        tmp.push(format!(".tmp-{}", std::process::id()));
-        let tmp = std::path::PathBuf::from(tmp);
+        let tmp = crate::fsutil::random_tmp_name(path);
         crate::fsutil::create_synced(&tmp, raw.as_bytes())?;
         #[cfg(unix)]
         {

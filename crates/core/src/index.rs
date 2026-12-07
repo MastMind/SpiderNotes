@@ -63,18 +63,12 @@ impl Index {
             std::fs::create_dir_all(dir)?;
         }
         let raw = serde_json::to_string_pretty(self)?;
-        let tmp = dir_tmp_name(&p);
+        let tmp = crate::fsutil::random_tmp_name(&p);
         crate::fsutil::create_synced(&tmp, raw.as_bytes())?;
         std::fs::rename(&tmp, &p)?;
         crate::fsutil::sync_dir(p.parent());
         Ok(())
     }
-}
-
-fn dir_tmp_name(p: &Path) -> std::path::PathBuf {
-    let mut s = p.as_os_str().to_os_string();
-    s.push(".tmp");
-    std::path::PathBuf::from(s)
 }
 
 #[cfg(test)]

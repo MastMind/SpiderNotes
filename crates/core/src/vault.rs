@@ -17,6 +17,12 @@ const MASS_GONE_PERCENT: u32 = 20;
 /// trash retention: deleted files are kept this long (30 days).
 const TRASH_RETENTION_SECS: u64 = 30 * 24 * 3600;
 
+/// 0.5.9 (M12): a peer can repeatedly create and delete large notes, each
+/// landing in the trash with a 30-day retention — unbounded disk growth. The
+/// total trash size is capped; once exhausted, a deleted file is removed
+/// without the retention safety net (bounded disk over a guaranteed net).
+const MAX_TRASH_BYTES: u64 = 1024 * 1024 * 1024;
+
 /// The outcome of `scan_and_repair`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ScanReport {
@@ -807,13 +813,53 @@ impl Vault {
         peer_name: &str,
         peer: Option<&crate::crdt::NoteState>,
     ) -> Result<bool> {
+        // 0.5.9: validate the peer-controlled strings BEFORE any file
+        // operation. `u.path` becomes a real file path (note writes, remote
+        // deletes, moves) and `u.hlc.device` becomes the shared-record key
+        // (crdt/shared/<uuid>-<device>); both used to reach outside the
+        // vault (absolute path / `..`) — arbitrary write/delete for a
+        // trusted peer. An honest peer only ever sends vault-relative .md
+        // paths and 16/64-hex device ids, so a violation is rejected
+        // wholesale: no file operation, no index entry, no clock absorption.
+        if !is_valid_peer_note_path(&u.path) {
+            tracing::warn!(
+                "rejecting update for {} from {peer_name}: invalid peer path ({} bytes)",
+                u.uuid,
+                u.path.len()
+            );
+            return Ok(false);
+        }
+        if !is_valid_hlc_device(&u.hlc.device) {
+            tracing::warn!(
+                "rejecting update for {} from {peer_name}: invalid hlc device ({} bytes)",
+                u.uuid,
+                u.hlc.device.len()
+            );
+            return Ok(false);
+        }
+        // 0.5.9 (M10): the declared hash is peer-controlled. The sender
+        // always sets it to body_hash of the exact bytes it sends, so when
+        // content is present a mismatch means a lying or corrupted peer.
+        // The BYTES are authoritative: every stored hash keys on
+        // body_hash(content), never on the declared value — a stored
+        // declared hash lets the peer make a Noop match different content
+        // or collide with a suppressed version's key.
+        let content_hash = u.content.as_deref().map(body_hash);
+        if let (Some(d), Some(c)) = (&u.hash, &content_hash) {
+            if d != c {
+                tracing::warn!(
+                    "update for {} from {peer_name}: declared hash {d} != content hash {c}; trusting the content",
+                    u.uuid
+                );
+            }
+        }
         // title/preview/encrypted/assets are filled in below when the content
         // arrives
         let mut incoming = NoteSummary {
             uuid: u.uuid,
             path: u.path.clone(),
             hlc: u.hlc.clone(),
-            hash: u.hash.clone().unwrap_or_default(),
+            hash: content_hash.clone().or_else(|| u.hash.clone()).unwrap_or_default(),
             deleted: u.deleted,
             title: String::new(),
             preview: String::new(),
@@ -862,7 +908,13 @@ impl Vault {
             && !u.forced
             && self
                 .conflicts
-                .is_suppressed(&u.uuid, u.hash.as_deref().unwrap_or_default())
+                .is_suppressed(
+                    &u.uuid,
+                    content_hash
+                        .as_deref()
+                        .or(u.hash.as_deref())
+                        .unwrap_or_default(),
+                )
         {
             self.absorb_clock(&u.hlc);
             self.save_index()?;
@@ -980,10 +1032,7 @@ impl Vault {
                 // decision. Any conflict whose peer side is exactly this
                 // version is moot (we now hold it) and is dropped.
                 let outcome = if u.forced {
-                    let h = u
-                        .hash
-                        .clone()
-                        .unwrap_or_else(|| body_hash(content));
+                    let h = content_hash.clone().unwrap_or_else(|| body_hash(content));
                     self.conflicts.clear_adopted(&u.uuid, &h);
                     // the resolution is authoritative: their (resolved) full
                     // CRDT state replaces ours — the losing branch is dropped
@@ -1033,7 +1082,7 @@ impl Vault {
                     // the file now holds the adopted content — the
                     // intent is done
                     self.clear_crdt_intent(&u.uuid);
-                    incoming.hash = u.hash.clone().unwrap_or_else(|| body_hash(content));
+                    incoming.hash = content_hash.clone().unwrap_or_else(|| body_hash(content));
                     (incoming.title, incoming.preview) = crate::note::title_preview(content);
                     incoming.encrypted = frontmatter::is_encrypted(content);
                     // the peer's asset BLOBS are written by the caller AFTER
@@ -1330,6 +1379,18 @@ impl Vault {
         // Already recorded (or rejected with "keep ours"): a peer re-sending
         // the same version on every sync must not re-store it.
         if self.conflicts.contains(&p.uuid, &their_hash) {
+            return;
+        }
+        // 0.5.9 (M11): the byte budget. A peer that records unboundedly many
+        // large conflicting versions would fill the disk; once the sidecar
+        // budget is exhausted the version is NOT stored (it stays on the peer
+        // and is re-requested — bounded cost, bounded disk).
+        if !self.conflicts.fits_sidecar(their_content.len(), crate::conflict::MAX_CONFLICT_BYTES) {
+            tracing::warn!(
+                "conflict store byte budget exhausted: not storing the peer's version \
+                 of {} ({peer_name}) — it stays on the peer",
+                p.path
+            );
             return;
         }
         let (title, preview) = crate::note::title_preview(their_content);
@@ -2372,12 +2433,55 @@ impl Vault {
         self.root.join(Index::DIR).join("trash")
     }
 
+    /// Total bytes currently held in the trash (all `trash/<uuid>/<ts>`
+    /// files). Used for the byte budget (M12).
+    pub fn trash_bytes(&self) -> u64 {
+        let Ok(uuids) = std::fs::read_dir(self.trash_dir()) else {
+            return 0;
+        };
+        let mut total = 0u64;
+        for uuid in uuids.flatten() {
+            let Ok(entries) = std::fs::read_dir(uuid.path()) else {
+                continue;
+            };
+            for e in entries.flatten() {
+                if let Ok(m) = e.metadata() {
+                    if m.is_file() {
+                        total = total.saturating_add(m.len());
+                    }
+                }
+            }
+        }
+        total
+    }
+
+    /// Whether a deleted file of `new_bytes` fits within `budget` given the
+    /// trash already held (M12). The budget is a parameter so tests can use a
+    /// small one; `trash_file` passes [`MAX_TRASH_BYTES`].
+    pub fn fits_in_trash(&self, new_bytes: u64, budget: u64) -> bool {
+        self.trash_bytes().saturating_add(new_bytes) <= budget
+    }
+
     /// Move `abs` into the trash: `trash/<uuid>/<ts>` (ts = deletion
     /// timestamp in ms; a same-millisecond collision gets a `-1`, `-2`
     /// suffix). Returns the destination, or `None` when the file is
     /// already gone.
+    ///
+    /// 0.5.9 (M12): when the trash byte budget is exhausted the file is
+    /// removed WITHOUT the retention safety net — a peer must not be able to
+    /// fill the disk via create/delete cycles.
     fn trash_file(&self, uuid: &Uuid, abs: &Path) -> Result<Option<PathBuf>> {
         if !abs.exists() {
+            return Ok(None);
+        }
+        let size = std::fs::metadata(abs).map(|m| m.len()).unwrap_or(0);
+        if !self.fits_in_trash(size, MAX_TRASH_BYTES) {
+            tracing::warn!(
+                "trash byte budget exhausted: deleting {} without the retention net",
+                abs.display()
+            );
+            std::fs::remove_file(abs)
+                .with_context(|| format!("delete {} (trash full)", abs.display()))?;
             return Ok(None);
         }
         let dir = self.trash_dir().join(uuid.to_string());
@@ -2394,6 +2498,13 @@ impl Vault {
         }
         std::fs::rename(abs, &dest)
             .with_context(|| format!("trash {} -> {}", abs.display(), dest.display()))?;
+        // L1: a trashed file is the user's content — owner read/write only,
+        // even if the original note pre-dates the 0600 default
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o600));
+        }
         Ok(Some(dest))
     }
 
@@ -2958,6 +3069,63 @@ pub fn normalize_rel_path(p: &str) -> Result<String> {
     Ok(trimmed.to_string())
 }
 
+/// 0.5.9: validate a note path that a PEER sends in a sync update. Unlike
+/// `normalize_rel_path` (lenient: it strips leading `/` for user-typed
+/// paths), this one REJECTS — a peer path becomes a real file path in
+/// `apply_update_peer` (note writes, remote deletes, moves), and an
+/// absolute path or `..` component would reach outside the vault.
+///
+/// Rules: non-empty, ≤4096 bytes, no NUL, not absolute (no leading `/`,
+/// no `C:` drive prefix), every component non-empty and not `.`/`..`,
+/// no reserved dir (`.spidernotes` / `.assets`), and a `.md` suffix (the
+/// vault only ever indexes `.md` notes, so an honest peer never sends
+/// anything else).
+pub fn is_valid_peer_note_path(p: &str) -> bool {
+    const MAX_LEN: usize = 4096;
+    let t = p.trim();
+    if t.is_empty() || t.len() > MAX_LEN || t.contains('\0') {
+        return false;
+    }
+    if t.starts_with('/') {
+        return false;
+    }
+    // Windows absolute path ("C:..." / "\\...")
+    if t.starts_with("\\\\") || (t.len() >= 2 && t.as_bytes()[1] == b':') {
+        return false;
+    }
+    if !t.ends_with(".md") {
+        return false;
+    }
+    for comp in t.split('/') {
+        if comp.is_empty() || comp == "." || comp == ".." {
+            return false;
+        }
+        if comp == Index::DIR || comp == ".assets" {
+            return false;
+        }
+    }
+    true
+}
+
+/// 0.5.9: a full device id is the hex of a 32-byte ed25519 public key —
+/// exactly 64 lowercase hex chars (`DeviceIdentity::id`).
+pub fn is_valid_device_id(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+/// 0.5.9: a short device id (HLC tiebreak, shared-record key) is the first
+/// 16 chars of a full id — exactly 16 lowercase hex chars.
+pub fn is_valid_short_device_id(s: &str) -> bool {
+    s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+/// 0.5.9: the `device` field an HLC carries is either a full or a short
+/// device id (both are produced by this codebase; anything else is
+/// foreign input).
+pub fn is_valid_hlc_device(s: &str) -> bool {
+    is_valid_device_id(s) || is_valid_short_device_id(s)
+}
+
 /// Normalize a relative folder path: strip leading/trailing `/`, forbid
 /// `..`, `.`, empty components and the reserved index dir.
 pub fn normalize_dir_rel_path(p: &str) -> Result<String> {
@@ -2986,6 +3154,11 @@ fn walk_dirs(root: &Path, dir: &Path, out: &mut Vec<String>) {
     };
     for e in entries.flatten() {
         let p = e.path();
+        // 0.5.9 (L3): never follow a symlinked dir — its target may be
+        // outside the vault (an untrusted archive or a local attacker).
+        if e.file_type().is_ok_and(|t| t.is_symlink()) {
+            continue;
+        }
         if !p.is_dir() {
             continue;
         }
@@ -3022,6 +3195,12 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
         if p.file_name().map(|n| n == ".spidernotes" || n == ".assets").unwrap_or(false) {
             continue;
         }
+        // 0.5.9 (L3): never follow a symlink (dir or file) — indexing the
+        // target would pull a file that lives outside the vault into the
+        // index and sync it to peers.
+        if e.file_type().is_ok_and(|t| t.is_symlink()) {
+            continue;
+        }
         if p.is_dir() {
             walk(&p, out)?;
         } else if p.extension().is_some_and(|x| x == "md") {
@@ -3042,6 +3221,11 @@ fn has_md_file(dir: &Path) -> bool {
     };
     for e in entries.flatten() {
         let p = e.path();
+        // 0.5.9 (L3): never follow a symlink (dir or file) — its target may
+        // be outside the vault.
+        if e.file_type().is_ok_and(|t| t.is_symlink()) {
+            continue;
+        }
         if p.is_dir() {
             if has_md_file(&p) {
                 return true;
@@ -3314,7 +3498,8 @@ mod tests {
         let u = NoteUpdate {
             uuid: Uuid::new_v4(),
             path: "from-peer.md".into(),
-            hlc: Hlc::from_parts(123, 0, "peer".into()),
+            // a real peer's HLC carries its 16-hex short device id
+            hlc: Hlc::from_parts(123, 0, "a1b2c3d4e5f60718".into()),
             hash: Some("h".into()),
             deleted: false,
             content: Some("# From peer".into()),
@@ -5138,5 +5323,275 @@ mod tests {
             before, after,
             "a failed record write must not update the manifest"
         );
+    }
+
+    // --- 0.5.9: peer input validation (path traversal / device format) ---
+    // A peer's NoteUpdate.path and hlc.device become FILE PATHS (note
+    // writes, remote deletes, shared-record keys). An honest peer only ever
+    // sends vault-relative `.md` paths and 16/64-hex device ids; anything
+    // else must be rejected wholesale — no file operation, no index entry,
+    // no clock absorption.
+
+    fn peer_update_with(path: &str, device: &str) -> NoteUpdate {
+        NoteUpdate {
+            uuid: Uuid::new_v4(),
+            path: path.into(),
+            hlc: Hlc::from_parts(crate::hlc::now_ms().saturating_add(1000), 0, device.into()),
+            hash: None,
+            deleted: false,
+            content: Some("# Evil\n".into()),
+            assets: None,
+            base_hash: None,
+            forced: false,
+            crdt: None,
+        }
+    }
+
+    const VALID_SHORT_DEV: &str = "a1b2c3d4e5f60718";
+
+    #[test]
+    fn peer_path_validator_rules() {
+        assert!(is_valid_peer_note_path("a.md"));
+        assert!(is_valid_peer_note_path("a/b/c.md"));
+        assert!(is_valid_peer_note_path(".hidden/n.md"));
+        assert!(!is_valid_peer_note_path(""));
+        assert!(!is_valid_peer_note_path("  "));
+        assert!(!is_valid_peer_note_path("/abs.md"));
+        assert!(!is_valid_peer_note_path("../x.md"));
+        assert!(!is_valid_peer_note_path("a/../b.md"));
+        assert!(!is_valid_peer_note_path("a/./b.md"));
+        assert!(!is_valid_peer_note_path("a//b.md"));
+        assert!(!is_valid_peer_note_path("a/b.md/"));
+        assert!(!is_valid_peer_note_path(".spidernotes/x.md"));
+        assert!(!is_valid_peer_note_path("a/.assets/x.md"));
+        assert!(!is_valid_peer_note_path("C:/x.md"));
+        assert!(!is_valid_peer_note_path("C:x.md"));
+        assert!(!is_valid_peer_note_path("\\\\share/x.md"));
+        assert!(!is_valid_peer_note_path("a/b.txt"));
+        assert!(!is_valid_peer_note_path("a\0b.md"));
+        assert!(!is_valid_peer_note_path(&"a".repeat(4097)));
+        assert!(is_valid_peer_note_path(&format!("a/{}.md", "b".repeat(4090))));
+    }
+
+    #[test]
+    fn device_id_format_rules() {
+        assert!(is_valid_device_id(&"a1b2c3d4".repeat(8)));
+        assert!(is_valid_device_id(&"0123456789abcdef".repeat(4)));
+        assert!(!is_valid_device_id(&"a1b2c3d4".repeat(7))); // 56
+        assert!(!is_valid_device_id(&"a1b2c3d4e".repeat(7))); // 63
+        assert!(!is_valid_device_id(&"g1b2c3d4".repeat(8))); // 'g' not hex
+        assert!(!is_valid_device_id(&"A1B2C3D4".repeat(8))); // uppercase
+        assert!(!is_valid_device_id(&"a1b2 c3d4".repeat(8))); // space
+        assert!(is_valid_short_device_id("a1b2c3d4e5f60718"));
+        assert!(!is_valid_short_device_id("a1b2c3d4e5f6071")); // 15
+        assert!(!is_valid_short_device_id("a1b2c3d4e5f607189")); // 17
+        assert!(!is_valid_short_device_id("A1B2C3D4E5F60718")); // uppercase
+        assert!(is_valid_hlc_device("a1b2c3d4e5f60718"));
+        assert!(is_valid_hlc_device(&"a1b2c3d4".repeat(8)));
+        assert!(!is_valid_hlc_device("evil"));
+    }
+
+    #[test]
+    fn peer_update_with_absolute_path_cannot_write_outside_vault() {
+        let (mut v, _g) = mk_vault();
+        let target = std::env::temp_dir().join(format!("sn-traversal-abs-{}", Uuid::new_v4()));
+        let u = peer_update_with(&target.display().to_string(), VALID_SHORT_DEV);
+        let applied = v.apply_update_peer(&u, "evil", None).unwrap();
+        assert!(!applied, "an absolute peer path must be rejected");
+        assert!(
+            !target.exists(),
+            "peer update wrote OUTSIDE the vault: {}",
+            target.display()
+        );
+        assert_eq!(v.notes().len(), 0, "a rejected update must not enter the index");
+        let _ = std::fs::remove_file(&target);
+    }
+
+    #[test]
+    fn peer_update_with_dotdot_path_cannot_escape_vault() {
+        let (mut v, g) = mk_vault();
+        let outside_name = format!("sn-traversal-dd-{}.md", Uuid::new_v4());
+        let outside = g.0.parent().unwrap().join(&outside_name);
+        let u = peer_update_with(&format!("../{outside_name}"), VALID_SHORT_DEV);
+        let applied = v.apply_update_peer(&u, "evil", None).unwrap();
+        assert!(!applied, "a '..' peer path must be rejected");
+        assert!(!outside.exists(), "peer update escaped the vault: {}", outside.display());
+        assert_eq!(v.notes().len(), 0);
+    }
+
+    #[test]
+    fn peer_update_with_traversal_hlc_device_is_rejected() {
+        // hlc.device becomes the shared-record file key
+        // (crdt/shared/<uuid>-<device>): a traversal there reaches
+        // .spidernotes/index.json (vault bricked) or any sibling file.
+        let (mut v, g) = mk_vault();
+        let u = peer_update_with("note.md", "../../../../index.json");
+        let applied = v.apply_update_peer(&u, "evil", None).unwrap();
+        assert!(!applied, "a non-hex hlc.device must be rejected");
+        assert_eq!(v.notes().len(), 0, "a rejected update must not enter the index");
+        // nothing may have been written outside the crdt/shared dir
+        let shared_dir = crate::crdt::Manifest::dir(&g.0).join("shared");
+        if shared_dir.exists() {
+            for e in std::fs::read_dir(&shared_dir).unwrap().flatten() {
+                let name = e.file_name().to_string_lossy().to_string();
+                assert!(!name.contains(".."), "stray shared record escaped: {name}");
+            }
+        }
+    }
+
+    #[test]
+    fn peer_update_with_nonhex_hlc_device_is_rejected() {
+        let (mut v, _g) = mk_vault();
+        let u = peer_update_with("note.md", "evil-device-name");
+        let applied = v.apply_update_peer(&u, "evil", None).unwrap();
+        assert!(!applied, "a non-hex hlc.device must be rejected");
+        assert_eq!(v.notes().len(), 0);
+    }
+
+    #[test]
+    fn peer_update_with_overlong_path_is_rejected() {
+        let (mut v, _g) = mk_vault();
+        let u = peer_update_with(&"a".repeat(5000), VALID_SHORT_DEV);
+        let applied = v.apply_update_peer(&u, "evil", None).unwrap();
+        assert!(!applied, "an overlong peer path must be rejected");
+        assert_eq!(v.notes().len(), 0);
+    }
+
+    // --- 0.5.9: H4 — a peer's pathological HLC must not poison the clock ---
+
+    #[test]
+    fn peer_update_with_max_ms_cannot_poison_device_clock() {
+        // hlc.ms = u64::MAX used to be absorbed into the persisted device
+        // clock verbatim (never self-healing): every later local note
+        // became a permanent LWW winner, and the poison propagated to
+        // every peer syncing the affected note.
+        let (mut v, _g) = mk_vault();
+        let mut u = peer_update_with("n.md", VALID_SHORT_DEV);
+        u.hlc.ms = u64::MAX;
+        v.apply_update_peer(&u, "evil", None).unwrap();
+        let now = crate::hlc::now_ms() as u128;
+        let clock = v.index.device_clock.clone().unwrap();
+        assert!(
+            clock.ms as u128 <= now + Hlc::MAX_FUTURE_MS,
+            "the persisted device clock must stay within now+24h, got {}",
+            clock.ms
+        );
+        // the next local note gets a sane timestamp too
+        let s = v.write("m.md", "local").unwrap();
+        assert!(
+            s.hlc.ms as u128 <= now + Hlc::MAX_FUTURE_MS + 10_000,
+            "local notes must not carry the poisoned timestamp"
+        );
+    }
+
+    // --- 0.5.9: M10 — a peer's declared hash must match the content ---
+
+    #[test]
+    fn peer_update_with_mismatched_hash_stores_the_content_hash() {
+        // The sender always sets the declared hash to body_hash of the exact
+        // bytes it sends. A peer that declares a hash that does NOT match its
+        // content is lying (or corrupted). The index must store the CONTENT
+        // hash: a stored declared hash lets the peer make a Noop match
+        // different content, or collide with a suppressed version's key.
+        let (mut v, _g) = mk_vault();
+        let content = "# T\npeer content A\n";
+        let lying = body_hash("totally different content");
+        assert_ne!(lying, body_hash(content), "test sanity: the lie must differ");
+        let u = NoteUpdate {
+            uuid: Uuid::new_v4(),
+            path: "n.md".into(),
+            hlc: Hlc::from_parts(crate::hlc::now_ms().saturating_add(1000), 0, VALID_SHORT_DEV.into()),
+            hash: Some(lying.clone()),
+            deleted: false,
+            content: Some(content.into()),
+            assets: None,
+            base_hash: None,
+            forced: false,
+            crdt: None,
+        };
+        let applied = v.apply_update_peer(&u, "liar", None).unwrap();
+        assert!(applied, "a new note from a peer must be applied");
+        let stored = v.get(&u.uuid).unwrap().hash.clone();
+        assert_eq!(
+            stored,
+            body_hash(content),
+            "the index must store the CONTENT hash, not the peer's declared hash"
+        );
+        assert_ne!(stored, lying, "the lying declared hash must not be stored");
+    }
+
+    // --- 0.5.9: M12 — the trash must not grow without bound ---
+
+    #[test]
+    fn trash_respects_the_byte_budget() {
+        let (mut v, _g) = mk_vault();
+        assert_eq!(v.trash_bytes(), 0);
+        // deleting a note lands its file in the trash (30-day retention)
+        let s = v.write("n.md", "x").unwrap();
+        v.delete(&s.uuid).unwrap();
+        let used = v.trash_bytes();
+        assert!(used > 0, "the deleted file must be in the trash");
+        // the gate: a file that just fits the remaining budget is allowed,
+        // one byte over is rejected (against the real 1 GiB budget)
+        assert!(v.fits_in_trash(MAX_TRASH_BYTES - used, MAX_TRASH_BYTES), "just fits");
+        assert!(
+            !v.fits_in_trash(MAX_TRASH_BYTES - used + 1, MAX_TRASH_BYTES),
+            "one byte over the budget must be rejected"
+        );
+    }
+
+    // 0.5.9 (L1): a trashed file is the user's content — owner read/write only
+    #[cfg(unix)]
+    #[test]
+    fn trashed_file_is_0600() {
+        use std::os::unix::fs::PermissionsExt;
+        let (mut v, g) = mk_vault();
+        let s = v.write("n.md", "secret").unwrap();
+        v.delete(&s.uuid).unwrap();
+        let dir = g.0.join(crate::index::Index::DIR).join("trash").join(s.uuid.to_string());
+        let entry = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .next()
+            .expect("the deleted file must be in the trash");
+        let mode = entry.metadata().unwrap().permissions().mode();
+        assert_eq!(
+            mode & 0o777,
+            0o600,
+            "trashed files must be 0600, got {:03o}",
+            mode & 0o777
+        );
+    }
+
+    // 0.5.9 (L3): a symlinked directory inside the vault must not be walked.
+    // Following it would index (and sync to peers) `.md` files that live
+    // OUTSIDE the vault (an untrusted archive or a local attacker plants the
+    // link; the target is arbitrary).
+    #[cfg(unix)]
+    #[test]
+    fn walk_does_not_follow_symlinked_dirs() {
+        use std::os::unix::fs::symlink;
+        let (mut v, g) = mk_vault();
+        v.write("real.md", "real note").unwrap();
+        // a sensitive note OUTSIDE the vault
+        let outside =
+            std::env::temp_dir().join(format!("sn-outside-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret.md"), b"secret external note").unwrap();
+        // a symlink inside the vault pointing at it
+        let link = g.0.join("link");
+        symlink(&outside, &link).unwrap();
+        let _report = v.scan_and_repair().unwrap();
+        let paths: Vec<String> = v.live_notes().iter().map(|n| n.path.clone()).collect();
+        assert!(
+            paths.iter().any(|p| p == "real.md"),
+            "the real note must be indexed"
+        );
+        assert!(
+            !paths.iter().any(|p| p.starts_with("link/")),
+            "a symlinked dir must not be walked into: {paths:?}"
+        );
+        let _ = std::fs::remove_file(&link);
+        let _ = std::fs::remove_dir_all(&outside);
     }
 }
