@@ -3,6 +3,34 @@
 All notable changes to SpiderNotes are documented here. The format is grouped
 by release; within a release, items are grouped by theme.
 
+## [0.5.10] — Windows peer-path hardening + release hygiene
+
+> **Security advisory — please update.** Versions **≤ 0.5.8 are vulnerable**:
+> a peer on your network could write or delete files *outside* your vault. A
+> peer's note path reached the filesystem after being split on `/` only, so on
+> Windows — where `\` is the separator — `a\..\..\x.md` and a leading `\x.md`
+> were real traversal/absolute paths, and the reserved dirs (`.spidernotes`,
+> `.assets`) were compared case-sensitively. **0.5.9** closes the vault escape
+> on every OS, but its path validator still let these Windows backslash forms
+> through, so 0.5.9's protection is **incomplete on Windows**. Update to
+> **0.5.10** (or later). Until 0.6 the app is for trusted networks only — a
+> device on the same network can impersonate a trusted device; do not use on
+> shared or public Wi-Fi.
+
+### What changed
+
+- **The peer-path validator is now OS-agnostic (R1–R6).** It rejects, on
+  every OS, any backslash (R1), any `:` in a component (R2), Windows reserved
+  device names with or without extension, case-insensitively (R3), a component
+  ending in `.` or ` ` (R4), the reserved dirs case-insensitively (R5), and
+  control characters U+0000–U+001F (R6). The asset write/delete guards get the
+  same rules (R1/R2/R4). Every network-path → file-op site (note writes,
+  move/rename, delete, asset paths) is validated before any filesystem call.
+- **Release hygiene.** `scripts/check-version.sh` fails the release build if
+  the app version drifts between the workspace manifest, `package.json`,
+  `tauri.conf.json`, the lock file, and (on a tag) the tag name. A
+  `windows-latest` CI job runs the core + p2p test suite as a baseline.
+
 ## [0.5.9] — Security hardening: a hostile peer can no longer escape the vault, poison the clock, lie about hashes, or fill the disk
 
 This release closes the fs-critical findings from the independent security

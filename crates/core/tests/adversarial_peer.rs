@@ -77,6 +77,62 @@ fn hostile_path_traversal_is_contained() {
     let _ = std::fs::remove_file(&outside);
 }
 
+/// P1 (R1): on Windows `\` is a path separator, so `a\..\x.md` and `\x.md`
+/// are real traversal/absolute paths. The validator rejects ANY backslash, so
+/// a write, a move/rename, or a delete at such a path is refused wholesale —
+/// no file outside the vault, nothing in the index, the original note intact.
+/// Cross-platform (no `#[cfg(windows)]`): on Linux the backslash is just a
+/// character, but the rejection must happen on every OS.
+#[test]
+fn hostile_backslash_path_is_contained() {
+    let (mut v, g) = mk_vault("bs");
+    let outside = g
+        .0
+        .parent()
+        .unwrap()
+        .join(format!("sn-adv-bs-{}.md", Uuid::new_v4()));
+    let outside_name = outside.file_name().unwrap().to_string_lossy().to_string();
+
+    // (a) a fresh write at a backslash path. The names end in `.md` so the
+    // request passes the suffix check and reaches the backslash rule (R1).
+    for evil in [
+        format!("a\\..\\..\\{outside_name}"), // backslash traversal
+        format!("\\{outside_name}"),          // leading backslash (absolute)
+    ] {
+        let u = update(&evil, DEV, "# pwn\n");
+        let applied = v.apply_update_peer(&u, "hostile", None).unwrap();
+        assert!(!applied, "a backslash path must be rejected: {evil}");
+        assert!(!outside.exists(), "no file may be written outside: {evil}");
+        // and the literal backslash-named file must not appear in the vault
+        assert!(!g.0.join(&evil).exists(), "no literal file in the vault: {evil}");
+    }
+    assert_eq!(v.notes().len(), 0, "a rejected update must not enter the index");
+
+    // (b) a move/rename to a backslash path (same uuid, new path)
+    let s = v.write("real.md", "legit").unwrap();
+    let mut u = update("a\\..\\evil.md", DEV, "# moved\n");
+    u.uuid = s.uuid;
+    let applied = v.apply_update_peer(&u, "hostile", None).unwrap();
+    assert!(!applied, "a backslash move target must be rejected");
+    assert!(
+        v.get(&s.uuid).is_some_and(|n| !n.deleted),
+        "the original note must survive a rejected move"
+    );
+
+    // (c) a delete at a backslash path
+    let mut u = update("\\evil.md", DEV, "# del\n");
+    u.uuid = s.uuid;
+    u.deleted = true;
+    let applied = v.apply_update_peer(&u, "hostile", None).unwrap();
+    assert!(!applied, "a backslash delete path must be rejected");
+    assert!(
+        v.get(&s.uuid).is_some_and(|n| !n.deleted),
+        "the note must not be deleted via a backslash path"
+    );
+    assert!(!outside.exists());
+    let _ = std::fs::remove_file(&outside);
+}
+
 /// C3: hlc.device becomes the shared-record key (crdt/shared/<uuid>-<dev>).
 /// A traversal device must be rejected (it reached the index / any sibling).
 #[test]

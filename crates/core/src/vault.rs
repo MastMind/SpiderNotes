@@ -3069,28 +3069,47 @@ pub fn normalize_rel_path(p: &str) -> Result<String> {
     Ok(trimmed.to_string())
 }
 
-/// 0.5.9: validate a note path that a PEER sends in a sync update. Unlike
-/// `normalize_rel_path` (lenient: it strips leading `/` for user-typed
+/// 0.5.9 / 0.5.10: validate a note path that a PEER sends in a sync update.
+/// Unlike `normalize_rel_path` (lenient: it strips leading `/` for user-typed
 /// paths), this one REJECTS — a peer path becomes a real file path in
-/// `apply_update_peer` (note writes, remote deletes, moves), and an
-/// absolute path or `..` component would reach outside the vault.
+/// `apply_update_peer` (note writes, remote deletes, moves), and an absolute
+/// path or `..` component would reach outside the vault.
 ///
-/// Rules: non-empty, ≤4096 bytes, no NUL, not absolute (no leading `/`,
-/// no `C:` drive prefix), every component non-empty and not `.`/`..`,
-/// no reserved dir (`.spidernotes` / `.assets`), and a `.md` suffix (the
-/// vault only ever indexes `.md` notes, so an honest peer never sends
-/// anything else).
+/// The rules are OS-agnostic: a path is rejected on EVERY OS if it would be
+/// dangerous on the STRICTEST one (Windows). Honest peers always send
+/// forward-slash, lowercase, reserved-name-free paths, so rejecting the
+/// Windows-hostile forms costs nothing and closes the cross-platform gap.
+///
+/// Rules: non-empty, ≤4096 bytes, no control characters (R6), no backslash
+/// (R1), not absolute (no leading `/`, no `C:`/`\\` form — R1/R2 cover the
+/// Windows absolutes), every component non-empty and not `.`/`..`, no `:` in
+/// any component (R2), no component ending in `.` or ` ` (R4), no reserved
+/// dir (`.spidernotes`/`.assets`, case-insensitive — R5), no Windows reserved
+/// device name (R3), and a `.md` suffix (the vault only ever indexes `.md`
+/// notes, so an honest peer never sends anything else).
 pub fn is_valid_peer_note_path(p: &str) -> bool {
     const MAX_LEN: usize = 4096;
     let t = p.trim();
-    if t.is_empty() || t.len() > MAX_LEN || t.contains('\0') {
+    if t.is_empty() || t.len() > MAX_LEN {
+        return false;
+    }
+    // R6: no control characters (U+0000-U+001F) — a NUL, newline or tab could
+    // truncate or confuse a downstream path handler.
+    if t.chars().any(|c| (c as u32) < 0x20) {
+        return false;
+    }
+    // R1: no backslash anywhere. Honest peers always use '/'; on Windows '\'
+    // is a path separator, so "a\..\x" and "\x" would be real traversal /
+    // absolute paths there.
+    if t.contains('\\') {
         return false;
     }
     if t.starts_with('/') {
         return false;
     }
-    // Windows absolute path ("C:..." / "\\...")
-    if t.starts_with("\\\\") || (t.len() >= 2 && t.as_bytes()[1] == b':') {
+    // Windows absolute path ("C:..." / "\\..."): the "\\" form is already
+    // caught by R1, the "C:" form by R2 (any ':' in a component).
+    if t.len() >= 2 && t.as_bytes()[1] == b':' {
         return false;
     }
     if !t.ends_with(".md") {
@@ -3100,11 +3119,44 @@ pub fn is_valid_peer_note_path(p: &str) -> bool {
         if comp.is_empty() || comp == "." || comp == ".." {
             return false;
         }
-        if comp == Index::DIR || comp == ".assets" {
+        // R2: no ':' in any component (drive letters / drive-relative paths).
+        if comp.contains(':') {
+            return false;
+        }
+        // R4: no component ending in '.' or ' ' — Windows silently strips
+        // trailing dots/spaces, so "a ./b.md" would land in "a/b.md" there.
+        if matches!(comp.chars().last(), Some('.' | ' ')) {
+            return false;
+        }
+        let lc = comp.to_ascii_lowercase();
+        // R5: reserved dirs, case-insensitive (Windows paths are
+        // case-insensitive, so ".SPIDERNOTES" is the same dir as ".spidernotes").
+        if lc == ".spidernotes" || lc == ".assets" {
+            return false;
+        }
+        // R3: Windows reserved device names (CON, PRN, AUX, NUL, COM1-9,
+        // LPT1-9), with or without extension, case-insensitive. The stem is
+        // the part before the first dot; a longer name (e.g. "connect") is
+        // not reserved.
+        let stem = lc.split('.').next().unwrap_or("");
+        if is_windows_reserved_stem(stem) {
             return false;
         }
     }
     true
+}
+
+/// 0.5.10 (P1/R3): the part of a Windows file name before the first dot that
+/// is a reserved device name (case-insensitive). Such a name cannot be used
+/// as a file or directory on Windows, so a peer sending it is not an honest
+/// cross-platform peer.
+fn is_windows_reserved_stem(stem: &str) -> bool {
+    const RESERVED: &[&str] = &[
+        "con", "prn", "aux", "nul",
+        "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9",
+        "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
+    ];
+    RESERVED.contains(&stem)
 }
 
 /// 0.5.9: a full device id is the hex of a 32-byte ed25519 public key —
@@ -5371,6 +5423,37 @@ mod tests {
         assert!(!is_valid_peer_note_path("a\0b.md"));
         assert!(!is_valid_peer_note_path(&"a".repeat(4097)));
         assert!(is_valid_peer_note_path(&format!("a/{}.md", "b".repeat(4090))));
+
+        // --- 0.5.10 (P1): the validator must behave identically on every OS.
+        // On Windows '\' is a separator and device names are reserved, so the
+        // rules below reject inputs that the old '/'-only split let through.
+        // R1: any backslash (honest peers always send '/')
+        assert!(!is_valid_peer_note_path("a\\..\\..\\x.md"));
+        assert!(!is_valid_peer_note_path("\\x.md"));
+        assert!(!is_valid_peer_note_path("a\\b.md"));
+        // R2: any ':' in any component (not just a leading drive letter)
+        assert!(!is_valid_peer_note_path("x/a:b.md"));
+        assert!(!is_valid_peer_note_path("a/b:c.md"));
+        // R3: Windows reserved device names, with or without extension,
+        // case-insensitive (a substring is NOT reserved)
+        assert!(!is_valid_peer_note_path("CON/b.md"));
+        assert!(!is_valid_peer_note_path("con.md"));
+        assert!(!is_valid_peer_note_path("Nul.md"));
+        assert!(!is_valid_peer_note_path("COM1/b.md"));
+        assert!(!is_valid_peer_note_path("lpt9.md"));
+        assert!(!is_valid_peer_note_path("prn/b.md"));
+        assert!(is_valid_peer_note_path("connect/b.md")); // not a reserved stem
+        assert!(is_valid_peer_note_path("console.md"));
+        // R4: a component ending in '.' or ' ' (Windows strips them)
+        assert!(!is_valid_peer_note_path("a ./b.md"));
+        assert!(!is_valid_peer_note_path("a./b.md"));
+        // R5: reserved dirs, case-insensitive
+        assert!(!is_valid_peer_note_path(".SPIDERNOTES/x.md"));
+        assert!(!is_valid_peer_note_path("a/.Assets/x.md"));
+        // R6: control characters U+0000-U+001F
+        assert!(!is_valid_peer_note_path("a\tb.md"));
+        assert!(!is_valid_peer_note_path("a\nb.md"));
+        assert!(!is_valid_peer_note_path("a\x1fb.md"));
     }
 
     #[test]

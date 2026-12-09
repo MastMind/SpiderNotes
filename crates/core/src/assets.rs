@@ -266,6 +266,15 @@ pub fn referenced_assets(root: &Path, content: &str) -> Vec<AssetRef> {
 /// created; an existing file is overwritten (the sender's hash is what the
 /// note's summary claims, so the bytes are authoritative).
 pub fn write(root: &Path, rel: &str, data: &[u8]) -> Result<()> {
+    // 0.5.10 (P1): R1/R2/R4 - reject Windows-hostile forms before the
+    // backslash -> slash normalization (which used to accept backslash paths).
+    let r = rel.trim();
+    if r.contains('\\')
+        || r.contains(':')
+        || r.split('/').any(|p| matches!(p.chars().last(), Some('.' | ' ')))
+    {
+        bail!("not an asset path: {rel}");
+    }
     let rel = rel.trim().replace('\\', "/");
     if !rel.starts_with(".assets/") && !rel.starts_with("assets/") {
         bail!("not an asset path: {rel}");
@@ -295,6 +304,15 @@ pub fn write(root: &Path, rel: &str, data: &[u8]) -> Result<()> {
 pub fn delete(root: &Path, paths: &[String]) -> Result<u64> {
     let mut freed = 0u64;
     for p in paths {
+        // 0.5.10 (P1): R1/R2/R4 - reject Windows-hostile forms before the
+        // backslash -> slash normalization.
+        let rp = p.trim();
+        if rp.contains('\\')
+            || rp.contains(':')
+            || rp.split('/').any(|c| matches!(c.chars().last(), Some('.' | ' ')))
+        {
+            bail!("not an asset path: {p}");
+        }
         let rel = p.trim().replace('\\', "/");
         if !rel.starts_with(".assets/") && !rel.starts_with("assets/") {
             bail!("not an asset path: {p}");
@@ -513,6 +531,14 @@ mod tests {
         assert!(write(&d, ".assets/../../outside.txt", b"x").is_err());
         assert!(write(&d, "/etc/passwd", b"x").is_err());
         assert!(write(&d, "note.md", b"x").is_err());
+        // 0.5.10 (P1): the same OS-agnostic rules as the note-path validator
+        // (R1 backslash, R2 colon, R4 trailing dot/space) apply to assets.
+        assert!(write(&d, ".assets\\a\\b.png", b"x").is_err(), "R1: backslash");
+        assert!(write(&d, ".assets/a:b.png", b"x").is_err(), "R2: colon");
+        assert!(write(&d, ".assets/a /b.png", b"x").is_err(), "R4: component ends in space");
+        assert!(write(&d, ".assets/a.png.", b"x").is_err(), "R4: component ends in dot");
+        // a legitimate nested asset still writes
+        write(&d, ".assets/sub/ok.png", b"1234").unwrap();
         let _ = std::fs::remove_dir_all(&d);
     }
 

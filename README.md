@@ -4,6 +4,11 @@ Local-first Markdown notes with peer-to-peer sync over your home network.
 No cloud, no server: notes are plain `.md` files in a folder you choose, and
 they sync directly between your devices.
 
+> **Security: trusted networks only (until 0.6).** Until 0.6 the app is meant
+> for trusted networks only. A device on the same network can impersonate a
+> trusted device and read or modify notes. Do not use on shared or public
+> Wi-Fi.
+
 > **Status: alpha.** Since v0.5.0 every known silent-data-loss path in the
 > sync engine is closed, and when the app is unsure which version of a note
 > to keep — including when YOUR open editor has gone stale against a synced

@@ -30,7 +30,49 @@ jobs:
         # provide
         run: cargo test -p spidernotes-core -p spidernotes-p2p -p spidernotes-server
 
+  # 0.5.10 (P2): Windows baseline. core + p2p only (server is Linux-only,
+  # the app crate needs system libs the build jobs provide). Every unix-only
+  # API in the test code is #[cfg(unix)]-gated, so this compiles on Windows;
+  # the 0.5.10 peer-path validator (P1) must behave identically here.
+  test-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: test-win-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            test-win-cargo-
+
+      - name: Test (windows)
+        # Known-failures list (tracked): none at baseline — the anticipated
+        # cross-platform hazards are handled in code (unix-only APIs are
+        # #[cfg(unix)]-gated, fs::rename replaces via MOVEFILE_REPLACE_EXISTING,
+        # sync_dir is #[cfg(unix)], the mDNS discovery test is best-effort).
+        # If a run below surfaces a failure unrelated to P1, add it here as a
+        # --skip with a "tracked:" reason and list it in the release report.
+        run: cargo test -p spidernotes-core -p spidernotes-p2p
+
+  # 0.5.10 (P3): the app version is duplicated across the workspace manifest,
+  # the frontend package, the Tauri config, the lock file, and (on a tag) the
+  # tag name. A drift means a stale artifact, so gate the release build on
+  # every copy agreeing.
+  check-version:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check version consistency
+        run: bash scripts/check-version.sh
+
   build:
+    needs: [check-version]
     strategy:
       fail-fast: false
       matrix:
