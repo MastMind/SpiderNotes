@@ -6,6 +6,7 @@ use spidernotes_p2p::agent::{
     capped_initiator, capped_responder, is_busy_error, SyncReport as P2pSyncReport,
 };
 use spidernotes_p2p::discovery::{Discovery, PeerEvent, PeerInfo};
+use spidernotes_p2p::relay::check_secret_strength;
 use spidernotes_p2p::transport::SyncListener;
 use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
@@ -168,6 +169,13 @@ async fn sync_vault_with_peers(
             tracing::debug!("sync: skipping untrusted peer {} ({})", p.name, p.device_id);
             continue;
         }
+        // 0.6 (C1): prefer the PINNED transport key (TOFU, set by the first
+        // verified signed session) over the mDNS/roster advertisement — a
+        // spoofed advertisement can no longer redirect this vault.
+        let remote_pub = st
+            .trust
+            .pinned_x25519_pub_bytes(&p.device_id)
+            .unwrap_or(p.x25519_pub);
         let mut attempt = 0;
         loop {
             attempt += 1;
@@ -197,7 +205,7 @@ async fn sync_vault_with_peers(
                     tracing::warn!("sync: relay not connected, skipping {}", p.name);
                     break;
                 };
-                capped_initiator(stream, &st.identity, p.x25519_pub, &mut v, SYNC_PROTOCOL_TIMEOUT, st.download_media.load(Ordering::SeqCst))
+                capped_initiator(stream, &st.identity, &st.trust, remote_pub, &mut v, SYNC_PROTOCOL_TIMEOUT, st.download_media.load(Ordering::SeqCst))
                     .await
             } else {
                 let Some(addr) = parse_peer_addr(&p.address, p.port) else {
@@ -216,7 +224,7 @@ async fn sync_vault_with_peers(
                             break;
                         }
                     };
-                capped_initiator(stream, &st.identity, p.x25519_pub, &mut v, SYNC_PROTOCOL_TIMEOUT, st.download_media.load(Ordering::SeqCst))
+                capped_initiator(stream, &st.identity, &st.trust, remote_pub, &mut v, SYNC_PROTOCOL_TIMEOUT, st.download_media.load(Ordering::SeqCst))
                     .await
             };
             match res {
@@ -1549,6 +1557,9 @@ pub fn set_p2p_port_setting(app: AppHandle, port: u16) -> Result<u16, String> {
         if secret.trim().is_empty() {
             return Err("secret is empty".into());
         }
+        // G3: the same strength floor the server enforces at start — a weak
+        // room secret is brute-forceable offline by the relay operator.
+        check_secret_strength(&secret).map_err(|msg| format!("secret is too weak: {msg}"))?;
         *st.server_cfg.lock().unwrap_or_else(|e| e.into_inner()) = Some(crate::state::ServerCfg {
             host: host.trim().to_string(),
             port,
@@ -1636,6 +1647,11 @@ pub async fn sync_with(app: AppHandle, peer: PeerInfo) -> Result<P2pSyncReport, 
             peer.name
         ));
     }
+    // 0.6 (C1): pinned transport key first (TOFU), advertisement as fallback
+    let remote_pub = st
+        .trust
+        .pinned_x25519_pub_bytes(&peer.device_id)
+        .unwrap_or(peer.x25519_pub);
     let mut attempt = 0;
     loop {
         attempt += 1;
@@ -1656,7 +1672,7 @@ pub async fn sync_with(app: AppHandle, peer: PeerInfo) -> Result<P2pSyncReport, 
             let stream = handle
                 .and_then(|h| h.open_session(&peer.device_id))
                 .ok_or_else(|| "relay server is not connected".to_string())?;
-            capped_initiator(stream, &st.identity, peer.x25519_pub, &mut v, SYNC_PROTOCOL_TIMEOUT, st.download_media.load(Ordering::SeqCst))
+            capped_initiator(stream, &st.identity, &st.trust, remote_pub, &mut v, SYNC_PROTOCOL_TIMEOUT, st.download_media.load(Ordering::SeqCst))
                 .await
         } else {
             let addr = parse_peer_addr(&peer.address, peer.port)
@@ -1665,7 +1681,7 @@ pub async fn sync_with(app: AppHandle, peer: PeerInfo) -> Result<P2pSyncReport, 
                 .await
                 .map_err(|_| format!("connect timeout to {addr}"))?
                 .map_err(|e| format!("cannot connect to {addr}: {e}"))?;
-            capped_initiator(stream, &st.identity, peer.x25519_pub, &mut v, SYNC_PROTOCOL_TIMEOUT, st.download_media.load(Ordering::SeqCst))
+            capped_initiator(stream, &st.identity, &st.trust, remote_pub, &mut v, SYNC_PROTOCOL_TIMEOUT, st.download_media.load(Ordering::SeqCst))
                 .await
         };
         match res {

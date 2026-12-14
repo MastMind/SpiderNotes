@@ -71,8 +71,23 @@ jobs:
       - name: Check version consistency
         run: bash scripts/check-version.sh
 
+  # 0.6.0 (H10): the webview's CSP must stay strict (no inline scripts, no
+  # wildcards) and the dead markdown deps (marked/dompurify — declared but
+  # never imported) must stay out of the frontend manifest. Pure config
+  # assertions, no browser needed; the headless-chromium check that the
+  # policy does not break the real bundle is app/scripts/check-csp.mjs.
+  security-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: CSP + dependency hygiene
+        run: node app/scripts/check-security.mjs
+
   build:
-    needs: [check-version]
+    needs: [check-version, security-check]
     strategy:
       fail-fast: false
       matrix:

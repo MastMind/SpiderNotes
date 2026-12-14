@@ -7,12 +7,13 @@ use crate::state::{AppState, ServerCfg, lock_vault};
 use spidernotes_p2p::agent::{capped_responder, reject_busy};
 use spidernotes_p2p::discovery::PeerInfo;
 use spidernotes_p2p::relay::{RelayStream, RosterPeer};
+use spidernotes_p2p::relay_tunnel::PinStore;
 use spidernotes_p2p::server_client::{ServerClient, ServerEvent};
 use std::collections::BTreeSet;
 use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::mpsc;
 
 fn set_status(st: &AppState, s: &str) {
@@ -79,6 +80,14 @@ async fn server_loop(
     // re-broadcasts the full roster, and re-triggering on an unchanged
     // roster just creates collision opportunities.
     let mut last_trusted: BTreeSet<String> = BTreeSet::new();
+    // H9: relay-key pins — TOFU on the first connection, strict afterwards.
+    // The store lives beside the device identity (<app_data>/spidernotes/),
+    // so pins survive restarts: a relay that changes its key later looks
+    // like the spoofed endpoint it would be.
+    let mut pins = match app.path().app_data_dir() {
+        Ok(dir) => PinStore::load(dir.join("spidernotes").join("relay_pins")),
+        Err(_) => PinStore::memory(),
+    };
     loop {
         if *stop_rx.borrow() {
             return;
@@ -86,7 +95,7 @@ async fn server_loop(
         set_status(&st, &format!("connecting to {}:{} …", cfg.host, cfg.port));
         let res = tokio::select! {
             _ = stop_rx.changed() => return,
-            r = ServerClient::connect(addr, &cfg.room, &cfg.secret, &st.identity) => r,
+            r = ServerClient::connect(addr, &cfg.room, &cfg.secret, &st.identity, &mut pins) => r,
         };
         match res {
             Ok((client, roster)) => {

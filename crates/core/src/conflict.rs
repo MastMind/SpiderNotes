@@ -208,6 +208,19 @@ impl ConflictStore {
         self.forced.clone()
     }
 
+    /// 0.6 (H1): does a PENDING conflict exist for this note from this
+    /// device? The `forced` flag on an incoming update is honored only
+    /// against one: the flag is self-reported, and an unconditional forced
+    /// adopt would let any peer silently overwrite any note (bypassing the
+    /// merge and conflict guards). `peer_id` is the (short) device id from
+    /// the conflicting version's HLC — the same value `record_conflict`
+    /// stores.
+    pub fn has_pending_from(&self, note_uuid: &Uuid, peer_id: &str) -> bool {
+        self.items
+            .iter()
+            .any(|c| c.note_uuid == *note_uuid && c.peer_id == peer_id)
+    }
+
     /// Remove a conflict by id (also deletes its content + CRDT sidecars).
     pub fn remove(&mut self, id: &str) -> bool {
         let before = self.items.len();

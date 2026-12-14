@@ -177,9 +177,59 @@ impl DeviceIdentity {
     }
 }
 
+/// 0.6 (C1): the canonical payload an ed25519 device key signs in a
+/// `Hello` / `HelloAck`. Domain-separated and length-prefixed: every field
+/// a peer relies on for identity (the device id, the display name, the
+/// clock, the x25519 transport key, the capabilities) is covered, and no
+/// field can be swapped by re-splitting another. Both sides rebuild the
+/// payload from the decoded message and verify it under the CLAIMED id's
+/// own public key — the id IS the key, so a valid signature proves the
+/// sender holds the private key of the device it claims to be.
+pub fn hello_sig_payload(
+    device: &str,
+    name: &str,
+    hlc: &crate::Hlc,
+    x25519_pub: &[u8; 32],
+    assets: bool,
+    crdt: bool,
+) -> Vec<u8> {
+    fn push_str(p: &mut Vec<u8>, s: &str) {
+        p.extend_from_slice(&(s.len() as u32).to_le_bytes());
+        p.extend_from_slice(s.as_bytes());
+    }
+    let mut p = Vec::with_capacity(64 + device.len() + name.len() + hlc.device.len());
+    p.extend_from_slice(b"SpiderNotes/Hello/v1");
+    push_str(&mut p, device);
+    push_str(&mut p, name);
+    p.extend_from_slice(&hlc.ms.to_le_bytes());
+    p.extend_from_slice(&hlc.counter.to_le_bytes());
+    push_str(&mut p, &hlc.device);
+    p.extend_from_slice(x25519_pub);
+    p.push(u8::from(assets));
+    p.push(u8::from(crdt));
+    p
+}
+
+/// 0.6 (C1): verify a Hello signature under the ed25519 public key that IS
+/// the claimed device id (hex). False on any malformed input — a bad id, a
+/// bad signature, a tampered payload.
+pub fn verify_hello_sig(device_id: &str, payload: &[u8], sig: &[u8; 64]) -> bool {
+    let Ok(bytes) = hex::decode(device_id) else {
+        return false;
+    };
+    let Ok(arr): Result<[u8; 32], _> = bytes.try_into() else {
+        return false;
+    };
+    let Ok(vk) = VerifyingKey::from_bytes(&arr) else {
+        return false;
+    };
+    vk.verify(payload, &Signature::from_bytes(sig)).is_ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Hlc;
 
     #[test]
     fn generate_and_roundtrip() {
@@ -234,5 +284,82 @@ mod tests {
         assert!(dir.join(FILE).exists());
         assert!(!old_dir.join(FILE).exists());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // --- 0.6 (C1): the signed-Hello binding ---
+
+    #[test]
+    fn hello_sig_payload_covers_every_field() {
+        let hlc = Hlc::from_parts(123, 7, "abcd1234abcd1234".into());
+        let key = [9u8; 32];
+        let p = hello_sig_payload("dev", "name", &hlc, &key, true, false);
+        // changing ANY covered field must change the payload: nothing about
+        // the identity claim may be omittable or swappable
+        let mut key2 = key;
+        key2[0] = 10;
+        assert_ne!(p, hello_sig_payload("dev2", "name", &hlc, &key, true, false));
+        assert_ne!(p, hello_sig_payload("dev", "name2", &hlc, &key, true, false));
+        assert_ne!(
+            p,
+            hello_sig_payload(
+                "dev",
+                "name",
+                &Hlc::from_parts(124, 7, "abcd1234abcd1234".into()),
+                &key,
+                true,
+                false
+            )
+        );
+        assert_ne!(
+            p,
+            hello_sig_payload(
+                "dev",
+                "name",
+                &Hlc::from_parts(123, 8, "abcd1234abcd1234".into()),
+                &key,
+                true,
+                false
+            )
+        );
+        assert_ne!(
+            p,
+            hello_sig_payload(
+                "dev",
+                "name",
+                &Hlc::from_parts(123, 7, "abcd1234abcd1235".into()),
+                &key,
+                true,
+                false
+            )
+        );
+        assert_ne!(p, hello_sig_payload("dev", "name", &hlc, &key2, true, false));
+        assert_ne!(p, hello_sig_payload("dev", "name", &hlc, &key, false, false));
+        assert_ne!(p, hello_sig_payload("dev", "name", &hlc, &key, true, true));
+        // length prefixes: "a"+"bc" must not equal "ab"+"c"
+        assert_ne!(
+            hello_sig_payload("a", "bc", &hlc, &key, true, false),
+            hello_sig_payload("ab", "c", &hlc, &key, true, false)
+        );
+    }
+
+    #[test]
+    fn hello_sig_verifies_under_the_device_id_key() {
+        let a = DeviceIdentity::generate("a").unwrap();
+        let hlc = Hlc::from_parts(1, 0, a.short_id());
+        let payload = hello_sig_payload(&a.id, "a", &hlc, &a.x25519_public, true, true);
+        let sig = a.sign(&payload);
+        assert!(verify_hello_sig(&a.id, &payload, &sig));
+        // an impostor's signature does not verify under the claimed id
+        let b = DeviceIdentity::generate("b").unwrap();
+        assert!(!verify_hello_sig(&a.id, &payload, &b.sign(&payload)));
+        // a tampered payload does not verify (one bit of the caps flag)
+        let mut p2 = payload.clone();
+        let last = p2.len() - 1;
+        p2[last] ^= 1;
+        assert!(!verify_hello_sig(&a.id, &p2, &sig));
+        // malformed ids never panic
+        assert!(!verify_hello_sig("not-hex", &payload, &sig));
+        assert!(!verify_hello_sig("", &payload, &sig));
+        assert!(!verify_hello_sig(&"ab".repeat(32), &payload, &sig));
     }
 }

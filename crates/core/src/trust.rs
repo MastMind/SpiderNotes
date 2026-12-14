@@ -21,6 +21,13 @@ pub struct TrustedDevice {
     pub device_id: String,
     pub name: String,
     pub added_at_ms: u64,
+    /// 0.6 (C1): the device's x25519 transport key (hex 32), pinned by the
+    /// first session verified with its signed Hello (TOFU). `None` for a
+    /// device paired before 0.6 — the first verified session pins it, so
+    /// upgrading never forces a re-pair. A pre-0.6 file simply lacks the
+    /// field and loads as `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub x25519_pub: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -87,15 +94,69 @@ impl TrustStore {
 
     pub fn add(&self, device_id: &str, name: &str) -> anyhow::Result<()> {
         let mut g = self.inner.lock().unwrap();
+        // re-approving a device (a rename, a re-pair) must not drop the
+        // pinned transport key: only an explicit `remove` clears it
+        let pinned = g.devices.get(device_id).and_then(|d| d.x25519_pub.clone());
         g.devices.insert(
             device_id.to_string(),
             TrustedDevice {
                 device_id: device_id.to_string(),
                 name: name.to_string(),
                 added_at_ms: now_ms(),
+                x25519_pub: pinned,
             },
         );
         Self::save_locked(&g)
+    }
+
+    /// The pinned x25519 transport key (hex) of a trusted device, if any:
+    /// `None` while the device was paired before 0.6 and has not yet
+    /// completed a signed session (TOFU pins it on the first one).
+    pub fn pinned_x25519_pub(&self, device_id: &str) -> Option<String> {
+        self.inner
+            .lock()
+            .unwrap()
+            .devices
+            .get(device_id)
+            .and_then(|d| d.x25519_pub.clone())
+    }
+
+    /// The pinned key as bytes — what the initiator uses for the handshake
+    /// instead of the (spoofable) mDNS / relay-roster advertisement. A
+    /// corrupted file (bad hex, wrong length) reads as `None`, never panics.
+    pub fn pinned_x25519_pub_bytes(&self, device_id: &str) -> Option<[u8; 32]> {
+        let bytes = hex::decode(self.pinned_x25519_pub(device_id)?).ok()?;
+        bytes.try_into().ok()
+    }
+
+    /// TOFU pin (0.6 C1): record the transport key a VERIFIED signed Hello
+    /// claimed for a trusted device. `Ok(true)` = freshly pinned;
+    /// `Ok(false)` = already pinned to this key; `Err` = the device
+    /// presents a DIFFERENT key than the pinned one — an impostor, or an
+    /// identity re-generated behind a kept device id: sync is refused
+    /// until the user re-pairs (remove + approve).
+    pub fn bind_x25519_pub(&self, device_id: &str, key_hex: &str) -> anyhow::Result<bool> {
+        if hex::decode(key_hex).map(|b| b.len()) != Ok(32) {
+            anyhow::bail!("malformed x25519 key for device {device_id}");
+        }
+        let mut g = self.inner.lock().unwrap();
+        let d = g
+            .devices
+            .get_mut(device_id)
+            .ok_or_else(|| anyhow::anyhow!("device {device_id} is not trusted"))?;
+        match &d.x25519_pub {
+            Some(p) if p == key_hex => Ok(false),
+            Some(p) => anyhow::bail!(
+                "trusted device {device_id} presents a different transport key \
+                 (pinned {p:.16}…, claimed {key_hex:.16}…) — re-pair it: remove \
+                 the device and approve it again"
+            ),
+            None => {
+                d.x25519_pub = Some(key_hex.to_string());
+                Self::save_locked(&g)?;
+                Ok(true)
+            }
+        }
     }
 
     pub fn remove(&self, device_id: &str) -> anyhow::Result<()> {
@@ -175,5 +236,81 @@ mod tests {
         t2.remove(&id).unwrap();
         let t3 = TrustStore::load_or_create().unwrap();
         assert!(!t3.is_trusted(&id));
+    }
+
+    // --- 0.6 (C1): TrustStore v2 — the pinned transport key (TOFU) ---
+
+    #[test]
+    fn v1_file_loads_unpinned_and_the_first_verified_session_pins_it() {
+        // The pre-0.6 trusted.json: no x25519_pub field at all. It must
+        // load (no re-pairing), stay trusted, and be pinning-ready.
+        let base =
+            std::env::temp_dir().join(format!("sn-trust-v1-{}", uuid::Uuid::new_v4()));
+        let dir = base.join("spidernotes");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(FILE),
+            r#"[{"device_id":"aa","name":"old","added_at_ms":1}]"#,
+        )
+        .unwrap();
+
+        let t = TrustStore::load_or_create_in(&base).unwrap();
+        assert!(t.is_trusted("aa"));
+        assert_eq!(t.pinned_x25519_pub("aa"), None, "v1 entries load unpinned");
+        assert_eq!(t.pinned_x25519_pub_bytes("aa"), None);
+
+        // TOFU: the first verified signed session pins the key …
+        let key = hex::encode([7u8; 32]);
+        assert!(t.bind_x25519_pub("aa", &key).unwrap(), "fresh pin");
+        assert_eq!(t.pinned_x25519_pub("aa").as_deref(), Some(key.as_str()));
+        assert_eq!(t.pinned_x25519_pub_bytes("aa"), Some([7u8; 32]));
+        // … the same key again is a no-op …
+        assert!(!t.bind_x25519_pub("aa", &key).unwrap(), "same key: no-op");
+        // … and a DIFFERENT key for a pinned id is refused (impostor).
+        let other = hex::encode([8u8; 32]);
+        let err = t.bind_x25519_pub("aa", &other).unwrap_err().to_string();
+        assert!(err.contains("different transport key"), "got: {err}");
+        // malformed keys never bind
+        assert!(t.bind_x25519_pub("aa", "nothex").is_err());
+        assert!(t.bind_x25519_pub("aa", &hex::encode([1u8; 31])).is_err());
+        // unknown devices are not silently pinned
+        assert!(t.bind_x25519_pub("ghost", &key).is_err());
+
+        // the pin survives a reload (it is the durable anchor now)
+        let t2 = TrustStore::load_or_create_in(&base).unwrap();
+        assert_eq!(t2.pinned_x25519_pub("aa").as_deref(), Some(key.as_str()));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn re_adding_a_trusted_device_keeps_its_pin() {
+        let t = TrustStore::memory();
+        t.add("dev", "n").unwrap();
+        let key = hex::encode([3u8; 32]);
+        t.bind_x25519_pub("dev", &key).unwrap();
+        // a rename / re-approval must not unpin
+        t.add("dev", "renamed").unwrap();
+        assert_eq!(t.pinned_x25519_pub("dev").as_deref(), Some(key.as_str()));
+        assert_eq!(t.list()[0].name, "renamed");
+        // only an explicit remove clears it
+        t.remove("dev").unwrap();
+        assert_eq!(t.pinned_x25519_pub("dev"), None);
+    }
+
+    #[test]
+    fn corrupted_pin_reads_as_none_not_panic() {
+        let base =
+            std::env::temp_dir().join(format!("sn-trust-corrupt-{}", uuid::Uuid::new_v4()));
+        let dir = base.join("spidernotes");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(FILE),
+            r#"[{"device_id":"aa","name":"old","added_at_ms":1,"x25519_pub":"zz"}]"#,
+        )
+        .unwrap();
+        let t = TrustStore::load_or_create_in(&base).unwrap();
+        assert!(t.is_trusted("aa"));
+        assert_eq!(t.pinned_x25519_pub_bytes("aa"), None, "bad hex: None");
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

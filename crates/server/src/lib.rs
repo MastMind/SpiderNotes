@@ -1,6 +1,13 @@
 //! SpiderNotes relay server.
 //!
 //! A stateless TCP relay with dynamic rooms:
+//! - H9 (0.6.0): every connection opens with a Noise_XX handshake — the
+//!   server authenticates with a long-term x25519 key (loaded or created
+//!   from the key file; its fingerprint is logged at start for out-of-band
+//!   verification, clients pin it on first connect) and cross-checks the
+//!   Join's x25519_pub claim against the key the handshake proved. Join
+//!   metadata and the room proof never reach the wire in the clear, and a
+//!   plaintext endpoint cannot complete a join.
 //! - ONE global secret (configured at startup) gates all access. It is
 //!   proved with an HMAC challenge and is never transmitted.
 //! - Rooms are created by the FIRST client that joins a room name and
@@ -17,12 +24,17 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
 
 use spidernotes_p2p::relay::{
-    random_nonce, read_frame, verify_room_proof, write_frame, encode, RelayMsg, RosterPeer,
+    encode, fmt_version, random_nonce, verify_room_proof, RelayMsg, RosterPeer,
+    PROTOCOL_VERSION,
+};
+use spidernotes_p2p::relay_tunnel::{
+    fingerprint, generate_seed, public_from_seed, responder_handshake, write_private_atomic,
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
@@ -102,6 +114,10 @@ impl AuthLimiter {
 #[derive(Clone)]
 pub struct Server {
     secret: Arc<String>,
+    /// H9: the relay's long-term x25519 identity seed (Noise_XX static
+    /// key). Clients pin the public key on first connect; it must be
+    /// STABLE across restarts — hence the key file.
+    identity_seed: Arc<[u8; 32]>,
     rooms: Arc<Mutex<HashMap<String, Room>>>,
     stats: Arc<Stats>,
     active: Arc<AtomicU32>,
@@ -112,9 +128,41 @@ pub struct Server {
 }
 
 impl Server {
+    /// A server with a fresh EPHEMERAL identity — tests only; a restarting
+    /// server must use [`Server::with_key_file`] or every client sees a
+    /// "spoofed relay" key change on every start.
     pub fn new(secret: String) -> Self {
+        Self::with_seed(secret, generate_seed())
+    }
+
+    /// The relay's long-term identity: load a 32-byte x25519 seed from
+    /// `path`, or generate and persist one (hardened private write, 0600).
+    /// Log [`Server::fingerprint`] at start — it is the value clients pin
+    /// and the operator verifies out-of-band on the first connection.
+    pub fn with_key_file(secret: String, path: PathBuf) -> anyhow::Result<Self> {
+        let seed = match std::fs::read(&path) {
+            Ok(raw) if raw.len() == 32 => {
+                let mut s = [0u8; 32];
+                s.copy_from_slice(&raw);
+                s
+            }
+            Ok(raw) => {
+                anyhow::bail!("key file {} is not 32 bytes (got {})", path.display(), raw.len())
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let s = generate_seed();
+                write_private_atomic(&path, &s)?;
+                s
+            }
+            Err(e) => return Err(anyhow::anyhow!("key file {}: {e}", path.display())),
+        };
+        Ok(Self::with_seed(secret, seed))
+    }
+
+    fn with_seed(secret: String, identity_seed: [u8; 32]) -> Self {
         Self {
             secret: Arc::new(secret),
+            identity_seed: Arc::new(identity_seed),
             rooms: Arc::new(Mutex::new(HashMap::new())),
             stats: Arc::new(Stats::default()),
             active: Arc::new(AtomicU32::new(0)),
@@ -123,6 +171,16 @@ impl Server {
             idle_timeout: DEFAULT_IDLE_TIMEOUT,
             max_connections: DEFAULT_MAX_CONNECTIONS,
         }
+    }
+
+    /// The relay's long-term public key.
+    pub fn identity_pub(&self) -> [u8; 32] {
+        public_from_seed(&self.identity_seed)
+    }
+
+    /// sha256-hex fingerprint of the identity — the value clients pin.
+    pub fn fingerprint(&self) -> String {
+        fingerprint(&self.identity_pub())
     }
 
     /// Test/override knobs (production defaults are generous).
@@ -283,7 +341,8 @@ impl Server {
 
     // ---------- data connection ----------
 
-    /// One client connection: join handshake + frame routing until drop.
+    /// One client connection: Noise tunnel + join handshake + frame
+    /// routing until drop.
     async fn handle(&self, stream: TcpStream, peer: SocketAddr) -> anyhow::Result<()> {
         // An address that burned its bad-proof budget is dropped at the door:
         // no handshake, no frames — the connection is closed immediately.
@@ -291,20 +350,38 @@ impl Server {
             tracing::warn!("data connection {peer}: rejected (auth rate limit)");
             return Ok(());
         }
-        let (rd, wr) = stream.into_split();
-        let mut rd = rd;
-        let mut wr = wr;
+        // H9: the WHOLE connection is Noise_XX-wrapped BEFORE a single
+        // protocol byte — the relay authenticates with its long-term key
+        // (clients pin it), the client proves its device key, and join
+        // metadata + the room-proof material never reach the wire in the
+        // clear.
+        let (mut rd, mut wr, client_rs) = match tokio::time::timeout(
+            self.auth_timeout,
+            responder_handshake(stream, &self.identity_seed),
+        )
+        .await
+        {
+            Ok(Ok(t)) => t,
+            Ok(Err(e)) => {
+                tracing::debug!("data connection {peer}: tunnel handshake failed: {e}");
+                return Ok(());
+            }
+            Err(_) => {
+                tracing::debug!("data connection {peer}: auth timeout (handshake)");
+                return Ok(());
+            }
+        };
 
         // JOIN (an address that stalls the handshake is dropped, not held)
-        let frame = match tokio::time::timeout(self.auth_timeout, read_frame(&mut rd)).await {
+        let frame = match tokio::time::timeout(self.auth_timeout, rd.recv_frame()).await {
             Ok(f) => f?,
             Err(_) => {
                 tracing::debug!("data connection {peer}: auth timeout");
                 return Ok(());
             }
         };
-        let RelayMsg::Join { room, device_id, name, x25519_pub, nonce: nc } =
-            decode_frame(&frame)?
+        let RelayMsg::Join { room, device_id, name, x25519_pub, nonce: nc, version } =
+            tunnel_msg(&frame)?
         else {
             anyhow::bail!("expected join");
         };
@@ -317,29 +394,72 @@ impl Server {
         if !is_valid_device_id(&device_id) {
             anyhow::bail!("join device id is not a 64-hex device id");
         }
+        // G2: protocol versions must be major-compatible — a client from
+        // another major speaks different semantics; refuse with a clear
+        // error instead of failing obscurely downstream.
+        if version / 10_000 != PROTOCOL_VERSION / 10_000 {
+            self.stats.auth_failures.fetch_add(1, Ordering::Relaxed);
+            self.limiter.register_failure(peer.ip());
+            tracing::warn!(
+                "room {room}: REJECTED {name} ({}) @ {peer} — protocol version \
+                 mismatch (client {}, server {})",
+                short_id(&device_id),
+                fmt_version(version),
+                fmt_version(PROTOCOL_VERSION)
+            );
+            let _ = wr
+                .send_frame(&encode(&RelayMsg::Err {
+                    message: format!(
+                        "protocol version mismatch: server speaks {}, client sent {} \
+                         — update both sides",
+                        fmt_version(PROTOCOL_VERSION),
+                        fmt_version(version)
+                    ),
+                }))
+                .await;
+            anyhow::bail!("protocol version mismatch from {peer}");
+        }
+        // H8 at the transport layer: the Join must claim the key the
+        // handshake just PROVED. A joiner that cannot prove the key it
+        // names is refused before the room logic ever sees it.
+        if client_rs != x25519_pub {
+            self.stats.auth_failures.fetch_add(1, Ordering::Relaxed);
+            self.limiter.register_failure(peer.ip());
+            tracing::warn!(
+                "room {room}: REJECTED {name} ({}) @ {peer} — join claims key {} \
+                 but the transport handshake proved {}",
+                short_id(&device_id),
+                fingerprint(&x25519_pub),
+                fingerprint(&client_rs)
+            );
+            let _ = wr
+                .send_frame(&encode(&RelayMsg::Err {
+                    message: "transport key does not match the join claim".into(),
+                }))
+                .await;
+            anyhow::bail!("transport key mismatch from {peer}");
+        }
 
         // CHALLENGE + PROOF against the GLOBAL secret (never transmitted)
         let ns = random_nonce();
-        write_frame(&mut wr, &RelayMsg::Challenge { nonce: ns }).await?;
-        let frame = match tokio::time::timeout(self.auth_timeout, read_frame(&mut rd)).await {
+        wr.send_frame(&encode(&RelayMsg::Challenge { nonce: ns })).await?;
+        let frame = match tokio::time::timeout(self.auth_timeout, rd.recv_frame()).await {
             Ok(f) => f?,
             Err(_) => {
                 tracing::debug!("data connection {peer}: auth timeout (proof)");
                 return Ok(());
             }
         };
-        let RelayMsg::Proof { mac } = decode_frame(&frame)? else {
+        let RelayMsg::Proof { mac } = tunnel_msg(&frame)? else {
             anyhow::bail!("expected proof");
         };
         if !verify_room_proof(&self.secret, &room, &nc, &ns, &mac) {
             self.stats.auth_failures.fetch_add(1, Ordering::Relaxed);
             self.limiter.register_failure(peer.ip());
             tracing::warn!("room {room}: auth FAILED from {peer} (bad secret)");
-            let _ = write_frame(
-                &mut wr,
-                &RelayMsg::Err { message: "bad secret".into() },
-            )
-            .await;
+            let _ = wr
+                .send_frame(&encode(&RelayMsg::Err { message: "bad secret".into() }))
+                .await;
             anyhow::bail!("bad secret from {peer}");
         }
 
@@ -352,39 +472,73 @@ impl Server {
 
         // get-or-create the room; a device may only sit in one room at a
         // time. (Log lines stay OUTSIDE the lock — see `leave`.)
-        let (created, roster, moved_from) = {
+        let (created, roster, moved_from, squat) = {
             let mut rooms = lock_rooms(&self.rooms);
-            let mut moved_from: Option<String> = None;
-            if let Some(old) = rooms
+            // H8: a device id is the room's global identity — peers sync to
+            // the roster entry it names. A joiner presenting a DIFFERENT
+            // transport key for an id already online is squatting that
+            // entry: its key would go into every roster broadcast, and
+            // victims trusting the id would sync their vaults to it.
+            // Refuse, change nothing. (Same id + same key = a legitimate
+            // reconnect or room move.)
+            let squat = rooms
                 .iter()
-                .find(|(_, r)| r.members.contains_key(&device_id))
-                .map(|(n, _)| n.clone())
-            {
-                rooms.get_mut(&old).unwrap().members.remove(&device_id);
-                maybe_drop_room(&mut rooms, &old);
-                broadcast_locked(&rooms, &old);
-                moved_from = Some(old);
-            }
-            let created = !rooms.contains_key(&room);
-            let r = rooms.entry(room.clone()).or_insert_with(|| {
-                Room { created_at: SystemTime::now(), members: HashMap::new() }
-            });
-            r.members.insert(
-                device_id.clone(),
-                Member {
-                    name: name.clone(),
-                    x25519_pub,
-                    addr: peer,
-                    joined_at: SystemTime::now(),
-                    frames: AtomicU64::new(0),
-                    bytes: AtomicU64::new(0),
-                    tx: out_tx.clone(),
-                },
-            );
-            let roster = roster_locked(&rooms, &room, &device_id);
-            broadcast_locked(&rooms, &room);
-            (created, roster, moved_from)
+                .any(|(_, r)| {
+                    r.members
+                        .get(&device_id)
+                        .is_some_and(|m| m.x25519_pub != x25519_pub)
+                });
+            let mut moved_from: Option<String> = None;
+            let (created, roster) = if squat {
+                (false, Vec::new())
+            } else {
+                if let Some(old) = rooms
+                    .iter()
+                    .find(|(_, r)| r.members.contains_key(&device_id))
+                    .map(|(n, _)| n.clone())
+                {
+                    rooms.get_mut(&old).unwrap().members.remove(&device_id);
+                    maybe_drop_room(&mut rooms, &old);
+                    broadcast_locked(&rooms, &old);
+                    moved_from = Some(old);
+                }
+                let created = !rooms.contains_key(&room);
+                let r = rooms.entry(room.clone()).or_insert_with(|| {
+                    Room { created_at: SystemTime::now(), members: HashMap::new() }
+                });
+                r.members.insert(
+                    device_id.clone(),
+                    Member {
+                        name: name.clone(),
+                        x25519_pub,
+                        addr: peer,
+                        joined_at: SystemTime::now(),
+                        frames: AtomicU64::new(0),
+                        bytes: AtomicU64::new(0),
+                        tx: out_tx.clone(),
+                    },
+                );
+                let roster = roster_locked(&rooms, &room, &device_id);
+                broadcast_locked(&rooms, &room);
+                (created, roster)
+            };
+            (created, roster, moved_from, squat)
         };
+        if squat {
+            tracing::warn!(
+                "room {room}: REJECTED {name} ({}) @ {peer} — that device id is \
+                 already online with a different transport key",
+                short_id(&device_id)
+            );
+            let _ = wr
+                .send_frame(&encode(&RelayMsg::Err {
+                    message: "device id already online with a different transport \
+                              key — possible impersonation"
+                        .into(),
+                }))
+                .await;
+            anyhow::bail!("H8 reject: {device_id} from {peer}");
+        }
         if let Some(old) = moved_from {
             tracing::info!("{name} ({device_id}) @ {peer} moved: room {old} -> {room}");
         }
@@ -394,7 +548,7 @@ impl Server {
             short_id(&device_id),
             if created { "new room" } else { "existing room" }
         );
-        if write_frame(&mut wr, &RelayMsg::Ok { roster }).await.is_err() {
+        if wr.send_frame(&encode(&RelayMsg::Ok { roster })).await.is_err() {
             self.leave(&room, &device_id, 0, 0);
             return Ok(());
         }
@@ -409,7 +563,7 @@ impl Server {
             let device_id = device_id.clone();
             async move {
                 while let Some(bytes) = out_rx.recv().await {
-                    if wr.write_all(&bytes).await.is_err() {
+                    if wr.send_frame(&bytes).await.is_err() {
                         let (frames, bytes) = s.member_counters(&room, &device_id);
                         s.leave(&room, &device_id, frames, bytes);
                         let _ = writer_done_tx.send(());
@@ -425,7 +579,7 @@ impl Server {
         // socket and a member slot until the network gives up on it).
         loop {
             let frame = tokio::select! {
-                r = tokio::time::timeout(self.idle_timeout, read_frame(&mut rd)) => match r {
+                r = tokio::time::timeout(self.idle_timeout, rd.recv_frame()) => match r {
                     Ok(Ok(f)) => f,
                     Ok(Err(_)) => break,
                     Err(_) => {
@@ -440,7 +594,7 @@ impl Server {
                 },
                 _ = &mut writer_done_rx => break,
             };
-            let decoded = match decode_frame(&frame) {
+            let decoded = match tunnel_msg(&frame) {
                 Ok(m) => m,
                 Err(_) => continue,
             };
@@ -662,6 +816,16 @@ fn decode_frame(frame: &[u8]) -> anyhow::Result<RelayMsg> {
     spidernotes_p2p::relay::decode(frame).map_err(|e| anyhow::anyhow!("relay frame: {e}"))
 }
 
+/// One tunnel frame -> RelayMsg: the tunnel plaintext is `encode`'s output
+/// (`[u32 len][body]`); strip the (redundant under the tunnel's own
+/// framing) length prefix and decode the body.
+fn tunnel_msg(frame: &[u8]) -> anyhow::Result<RelayMsg> {
+    if frame.len() < 4 {
+        anyhow::bail!("relay frame too short");
+    }
+    decode_frame(&frame[4..])
+}
+
 /// Lock the rooms map, tolerating a poisoned mutex: a panic under the lock
 /// (e.g. a bad string in a log line) must degrade to "skip this operation",
 /// never kill every later inspection or route.
@@ -672,7 +836,9 @@ fn lock_rooms(rooms: &Mutex<HashMap<String, Room>>) -> MutexGuard<'_, HashMap<St
 #[cfg(test)]
 mod tests {
     use super::*;
-    use spidernotes_p2p::relay::{random_nonce, read_frame, room_proof, write_frame, RosterPeer};
+    use spidernotes_core::DeviceIdentity;
+    use spidernotes_p2p::relay::{encode, random_nonce, read_frame, room_proof, RosterPeer};
+    use spidernotes_p2p::relay_tunnel::{initiator_handshake, PinStore, TunnelReader, TunnelWriter};
     use tokio::net::{TcpListener, TcpStream};
     use tokio::time::timeout;
 
@@ -690,41 +856,73 @@ mod tests {
         (addr, task)
     }
 
-    /// Full join handshake with the given secret (right or wrong).
-    async fn join(
-        s: &mut TcpStream,
+    /// H9: the Noise_XX handshake against the server FIRST (the identity
+    /// proves the key the Join claims — exactly what the real client does),
+    /// then the join protocol THROUGH the tunnel. Returns the live tunnel
+    /// halves (dropping them drops the connection) + the roster.
+    async fn tunnel_join_with(
+        stream: TcpStream,
+        identity: &DeviceIdentity,
         room: &str,
         device_id: &str,
         name: &str,
         secret: &str,
-    ) -> Result<Vec<RosterPeer>, String> {
+    ) -> Result<(TunnelReader, TunnelWriter, Vec<RosterPeer>), String> {
+        let mut pins = PinStore::memory();
+        let (mut rd, mut wr) = initiator_handshake(stream, identity, &mut pins, "test-relay")
+            .await
+            .map_err(|e| e.to_string())?;
         let nc = random_nonce();
-        write_frame(
-            s,
-            &RelayMsg::Join {
-                room: room.into(),
-                device_id: device_id.into(),
-                name: name.into(),
-                x25519_pub: [7u8; 32],
-                nonce: nc,
-            },
-        )
+        wr.send_frame(&encode(&RelayMsg::Join {
+            room: room.into(),
+            device_id: device_id.into(),
+            name: name.into(),
+            x25519_pub: identity.x25519_public,
+            nonce: nc,
+            version: PROTOCOL_VERSION,
+        }))
         .await
         .map_err(|e| e.to_string())?;
-        let frame = read_frame(s).await.map_err(|e| e.to_string())?;
-        let RelayMsg::Challenge { nonce: ns } = decode_frame(&frame).map_err(|e| e.to_string())?
+        let frame = rd.recv_frame().await.map_err(|e| e.to_string())?;
+        let RelayMsg::Challenge { nonce: ns } = tunnel_msg(&frame).map_err(|e| e.to_string())?
         else {
             return Err("expected challenge".into());
         };
         let mac = room_proof(secret, room, &nc, &ns);
-        write_frame(s, &RelayMsg::Proof { mac })
+        wr.send_frame(&encode(&RelayMsg::Proof { mac }))
             .await
             .map_err(|e| e.to_string())?;
-        let frame = read_frame(s).await.map_err(|e| e.to_string())?;
-        match decode_frame(&frame).map_err(|e| e.to_string())? {
-            RelayMsg::Ok { roster } => Ok(roster),
+        let frame = rd.recv_frame().await.map_err(|e| e.to_string())?;
+        match tunnel_msg(&frame).map_err(|e| e.to_string())? {
+            RelayMsg::Ok { roster } => Ok((rd, wr, roster)),
             RelayMsg::Err { message } => Err(message),
             other => Err(format!("unexpected {other:?}")),
+        }
+    }
+
+    /// Join with a fresh random identity (the common case).
+    async fn tunnel_join(
+        stream: TcpStream,
+        room: &str,
+        device_id: &str,
+        name: &str,
+        secret: &str,
+    ) -> Result<(TunnelReader, TunnelWriter, Vec<RosterPeer>), String> {
+        let identity = DeviceIdentity::generate("lib-test").unwrap();
+        tunnel_join_with(stream, &identity, room, device_id, name, secret).await
+    }
+
+    /// Like `expect_closed`, but through an established tunnel: drains any
+    /// frames and waits for the server to drop the connection.
+    async fn expect_closed_tunnel(rd: &mut TunnelReader, label: &str) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            let wait = deadline.saturating_duration_since(std::time::Instant::now());
+            match timeout(wait, rd.recv_frame()).await {
+                Ok(Ok(_)) => continue, // a frame — keep waiting for the close
+                Ok(Err(_)) => return, // EOF — dropped as expected
+                Err(_) => panic!("{label}: the server did not drop the connection in time"),
+            }
         }
     }
 
@@ -785,8 +983,8 @@ mod tests {
 
         // ten failed handshakes, all from 127.0.0.1
         for _ in 0..10 {
-            let mut stream = TcpStream::connect(addr).await.unwrap();
-            match join(&mut stream, "room1", DEV, "n", "wrong-secret").await {
+            let stream = TcpStream::connect(addr).await.unwrap();
+            match tunnel_join(stream, "room1", DEV, "n", "wrong-secret").await {
                 Err(msg) => assert!(
                     msg.contains("bad secret"),
                     "expected bad-secret, got {msg:?}"
@@ -833,10 +1031,11 @@ mod tests {
         // + member slot forever: after the idle timeout the server drops it.
         let s = Server::new(SECRET.into()).with_idle_timeout(Duration::from_secs(2));
         let (addr, _task) = start(s).await;
-        let mut stream = TcpStream::connect(addr).await.unwrap();
-        join(&mut stream, "room1", DEV, "n", SECRET).await.expect("join ok");
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let (mut rd, _wr, _roster) =
+            tunnel_join(stream, "room1", DEV, "n", SECRET).await.expect("join ok");
         // now silence — the server must close the connection on its own
-        expect_closed(&mut stream, "idle connection").await;
+        expect_closed_tunnel(&mut rd, "idle connection").await;
     }
 
     #[tokio::test]
@@ -858,10 +1057,12 @@ mod tests {
             .with_max_connections(2)
             .with_idle_timeout(Duration::from_secs(60));
         let (addr, _task) = start(s).await;
-        let mut c1 = TcpStream::connect(addr).await.unwrap();
-        join(&mut c1, "room1", DEV, "n1", SECRET).await.expect("c1 admitted");
-        let mut c2 = TcpStream::connect(addr).await.unwrap();
-        join(&mut c2, "room1", DEV2, "n2", SECRET).await.expect("c2 admitted");
+        let c1s = TcpStream::connect(addr).await.unwrap();
+        let (_rd1, _wr1, _r1) =
+            tunnel_join(c1s, "room1", DEV, "n1", SECRET).await.expect("c1 admitted");
+        let c2s = TcpStream::connect(addr).await.unwrap();
+        let (_rd2, _wr2, _r2) =
+            tunnel_join(c2s, "room1", DEV2, "n2", SECRET).await.expect("c2 admitted");
         // the third connection must be dropped (no challenge, just EOF)
         let mut c3 = TcpStream::connect(addr).await.unwrap();
         expect_closed(&mut c3, "connection over the limit").await;
@@ -874,17 +1075,17 @@ mod tests {
         let s = Server::new(SECRET.into());
         let (addr, _task) = start(s).await;
 
-        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let stream = TcpStream::connect(addr).await.unwrap();
         let name = "n".repeat(256);
-        let r = join(&mut stream, "room1", DEV, &name, SECRET).await;
+        let r = tunnel_join(stream, "room1", DEV, &name, SECRET).await;
         assert!(
             r.is_err(),
             "an oversized join name must be rejected, got Ok roster"
         );
 
-        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let stream = TcpStream::connect(addr).await.unwrap();
         let room = "r".repeat(256);
-        let r = join(&mut stream, &room, DEV, "n", SECRET).await;
+        let r = tunnel_join(stream, &room, DEV, "n", SECRET).await;
         assert!(r.is_err(), "an oversized room name must be rejected");
     }
 
@@ -894,11 +1095,61 @@ mod tests {
         // only the real shape (64 lowercase hex) is admitted.
         let s = Server::new(SECRET.into());
         let (addr, _task) = start(s).await;
-        let mut stream = TcpStream::connect(addr).await.unwrap();
-        let r = join(&mut stream, "room1", "not-a-device-id", "n", SECRET).await;
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let r = tunnel_join(stream, "room1", "not-a-device-id", "n", SECRET).await;
         assert!(r.is_err(), "a malformed join device id must be rejected");
-        let mut stream = TcpStream::connect(addr).await.unwrap();
-        let r = join(&mut stream, "room1", DEV, "n", SECRET).await;
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let r = tunnel_join(stream, "room1", DEV, "n", SECRET).await;
         assert!(r.is_ok(), "a valid 64-hex device id must be admitted");
+    }
+
+    #[tokio::test]
+    async fn same_device_id_with_a_different_key_is_rejected() {
+        // H8: a device id is the room's global identity — peers sync to the
+        // roster entry it names. A joiner that proves the secret but
+        // presents a DIFFERENT transport key for an id already online is
+        // squatting that entry: its key goes into every roster broadcast,
+        // and victims trusting the id would sync their vaults to it. Refuse.
+        // (H9: every joiner now also PROVES its key in the Noise handshake
+        // — the impostor proves a different identity's key, which is
+        // exactly the squatting H8 refuses.)
+        let s = Server::new(SECRET.into());
+        let (addr, _task) = start(s).await;
+        let id1 = DeviceIdentity::generate("h8-genuine").unwrap();
+        let id2 = DeviceIdentity::generate("h8-impostor").unwrap();
+        let id3 = DeviceIdentity::generate("h8-other").unwrap();
+
+        // the genuine device joins (proving id1's key); the tunnel halves
+        // stay alive so the id is still online for the impostor's attempt
+        let c1 = TcpStream::connect(addr).await.unwrap();
+        let (_rd1, _wr1, _r1) = tunnel_join_with(c1, &id1, "room1", DEV, "n1", SECRET)
+            .await
+            .expect("genuine join");
+
+        // the impostor: same device id, a DIFFERENT identity/key
+        let c2 = TcpStream::connect(addr).await.unwrap();
+        match tunnel_join_with(c2, &id2, "room1", DEV, "impostor", SECRET).await {
+            Err(msg) => assert!(
+                msg.contains("transport key"),
+                "the rejection must say why, got: {msg:?}"
+            ),
+            Ok(_) => panic!(
+                "H8: a same-id / different-key join was accepted — the trusted \
+                 roster entry is squattable"
+            ),
+        }
+
+        // the genuine device may still (re)join with ITS identity (reconnect
+        // and room moves are legitimate)
+        let c3 = TcpStream::connect(addr).await.unwrap();
+        tunnel_join_with(c3, &id1, "room1", DEV, "n1", SECRET)
+            .await
+            .expect("same id + same key must be admitted");
+
+        // other device ids are unaffected
+        let c4 = TcpStream::connect(addr).await.unwrap();
+        tunnel_join_with(c4, &id3, "room1", DEV2, "n2", SECRET)
+            .await
+            .expect("a different device id joins fine");
     }
 }

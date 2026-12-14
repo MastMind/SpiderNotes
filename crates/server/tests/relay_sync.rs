@@ -31,6 +31,7 @@ use spidernotes_p2p::agent::{
 };
 use spidernotes_p2p::discovery::PeerInfo;
 use spidernotes_p2p::relay::{RelayStream, RosterPeer};
+use spidernotes_p2p::relay_tunnel::PinStore;
 use spidernotes_p2p::server_client::{ServerClient, ServerEvent, ServerHandle};
 use spidernotes_server::Server;
 use tokio::io::AsyncWriteExt;
@@ -330,10 +331,17 @@ impl Node {
             let stream = h
                 .and_then(|h| h.open_session(&peer.device_id))
                 .ok_or_else(|| "relay server is not connected".to_string())?;
+            // 0.6 (C1): prefer the PINNED transport key (TOFU, set by the
+            // first verified signed session) over the roster-advertised one
+            let remote_pub = self
+                .trust
+                .pinned_x25519_pub_bytes(&peer.device_id)
+                .unwrap_or(peer.x25519_pub);
             match capped_initiator(
                 stream,
                 &self.identity,
-                peer.x25519_pub,
+                &self.trust,
+                remote_pub,
                 &mut v,
                 SYNC_TIMEOUT,
                 true,
@@ -411,13 +419,16 @@ async fn relay_loop(
     let mut backoff = Duration::from_millis(300);
     // Dedupe state lives for the whole loop (across reconnects), like the app.
     let mut last_trusted: BTreeSet<String> = BTreeSet::new();
+    // H9: the relay-key pin store lives for the whole loop (across
+    // reconnects), like the app's file-backed store lives across restarts.
+    let mut pins = PinStore::memory();
     loop {
         if *stop_rx.borrow() {
             return;
         }
         let res = tokio::select! {
             _ = stop_rx.changed() => return,
-            r = ServerClient::connect(addr, room, secret, &identity) => r,
+            r = ServerClient::connect(addr, room, secret, &identity, &mut pins) => r,
         };
         match res {
             Ok((client, roster)) => {
@@ -625,7 +636,11 @@ async fn sync_vault_with_peers(
                     break;
                 }
                 Some(stream) => {
-                    capped_initiator(stream, identity, p.x25519_pub, &mut v, SYNC_TIMEOUT, true)
+                    // 0.6 (C1): pinned key first (TOFU), roster key as fallback
+                    let remote_pub = trust
+                        .pinned_x25519_pub_bytes(&p.device_id)
+                        .unwrap_or(p.x25519_pub);
+                    capped_initiator(stream, identity, trust, remote_pub, &mut v, SYNC_TIMEOUT, true)
                         .await
                 }
             };

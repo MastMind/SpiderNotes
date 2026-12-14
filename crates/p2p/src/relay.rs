@@ -28,6 +28,18 @@ type HmacSha256 = Hmac<Sha256>;
 
 pub const MAX_FRAME: u32 = 64 * 1024 * 1024;
 
+/// The relay protocol version this build speaks, as
+/// `major * 10000 + minor * 100 + patch` (0.6.0 = 60000). Every Join
+/// carries it; a server refuses a DIFFERENT major with a clear error
+/// instead of failing obscurely downstream. Bump alongside the crate
+/// version whenever the protocol changes.
+pub const PROTOCOL_VERSION: u32 = 60000;
+
+/// `0.6.0` for a `major * 10000 + minor * 100 + patch` version.
+pub fn fmt_version(v: u32) -> String {
+    format!("{}.{}.{}", v / 10_000, (v / 100) % 100, v % 100)
+}
+
 // message tags
 const TAG_JOIN: u8 = 0x01;
 const TAG_CHALLENGE: u8 = 0x02;
@@ -52,6 +64,9 @@ pub enum RelayMsg {
         name: String,
         x25519_pub: [u8; 32],
         nonce: [u8; 32],
+        /// G2: the client's protocol version — the server refuses a
+        /// different major (see `PROTOCOL_VERSION`).
+        version: u32,
     },
     Challenge {
         nonce: [u8; 32],
@@ -149,13 +164,14 @@ fn decode_roster(cur: &mut Cursor) -> io::Result<Vec<RosterPeer>> {
 pub fn encode(msg: &RelayMsg) -> Vec<u8> {
     let mut body: Vec<u8> = Vec::new();
     match msg {
-        RelayMsg::Join { room, device_id, name, x25519_pub, nonce } => {
+        RelayMsg::Join { room, device_id, name, x25519_pub, nonce, version } => {
             body.push(TAG_JOIN);
             put_bytes(&mut body, room.as_bytes());
             put_bytes(&mut body, device_id.as_bytes());
             put_bytes(&mut body, name.as_bytes());
             body.extend_from_slice(x25519_pub);
             body.extend_from_slice(nonce);
+            body.extend_from_slice(&version.to_le_bytes());
         }
         RelayMsg::Challenge { nonce } => {
             body.push(TAG_CHALLENGE);
@@ -200,7 +216,8 @@ pub fn decode(frame: &[u8]) -> io::Result<RelayMsg> {
             let name = cur.str()?;
             let x25519_pub = cur.fixed32()?;
             let nonce = cur.fixed32()?;
-            Ok(RelayMsg::Join { room, device_id, name, x25519_pub, nonce })
+            let version = cur.u32()?;
+            Ok(RelayMsg::Join { room, device_id, name, x25519_pub, nonce, version })
         }
         TAG_CHALLENGE => Ok(RelayMsg::Challenge { nonce: cur.fixed32()? }),
         TAG_PROOF => Ok(RelayMsg::Proof { mac: cur.fixed32()? }),
@@ -246,6 +263,34 @@ pub async fn write_frame<W: tokio::io::AsyncWrite + Unpin>(
     use tokio::io::AsyncWriteExt;
     let bytes = encode(msg);
     w.write_all(&bytes).await
+}
+
+/// G3: the room secret is the only gate on a room, and the relay operator
+/// sees the Join/Proof inside the tunnel — a weak secret can be captured
+/// and brute-forced offline. The server refuses to START with a weak
+/// secret; the app refuses to SAVE one. Returns a human-readable reason.
+pub fn check_secret_strength(secret: &str) -> Result<(), String> {
+    let s = secret.trim();
+    let chars: Vec<char> = s.chars().collect();
+    if chars.len() < 16 {
+        return Err(format!(
+            "the secret is {} character(s) — at least 16 are required: a relay \
+             operator can capture the room proof and brute-force a short secret \
+             offline",
+            chars.len()
+        ));
+    }
+    if chars.windows(2).all(|w| w[0] == w[1]) {
+        return Err("the secret is a single repeated character".into());
+    }
+    const TRIVIAL: &[&str] = &[
+        "password", "passcode", "qwerty", "letmein", "changeme", "12345678", "spidernotes", "admin",
+    ];
+    let lower = s.to_lowercase();
+    if let Some(t) = TRIVIAL.iter().find(|t| lower.contains(**t)) {
+        return Err(format!("the secret contains the trivially guessable word {t:?}"));
+    }
+    Ok(())
 }
 
 /// HMAC-SHA256(secret, room || nonce_client || nonce_server) — the proof a
@@ -545,6 +590,7 @@ mod tests {
                 name: "n".into(),
                 x25519_pub: [1; 32],
                 nonce: [2; 32],
+                version: PROTOCOL_VERSION,
             },
             RelayMsg::Challenge { nonce: [3; 32] },
             RelayMsg::Proof { mac: [4; 32] },
@@ -563,6 +609,34 @@ mod tests {
             let back = decode(&wire[4..]).unwrap();
             assert_eq!(wire, encode(&back), "roundtrip mismatch");
         }
+    }
+
+    #[test]
+    fn weak_secrets_are_refused() {
+        // G3: the room secret gates the room, and the relay operator sees
+        // the proof inside the tunnel — a weak secret is brute-forceable
+        // offline. Server start AND app config must refuse weak ones.
+        assert!(check_secret_strength("s3cret").is_err(), "8 chars: too short");
+        assert!(
+            check_secret_strength("abcdefghijklmno").is_err(),
+            "15 chars: below the floor"
+        );
+        assert!(
+            check_secret_strength("aaaaaaaaaaaaaaaa").is_err(),
+            "a single repeated character is no secret"
+        );
+        assert!(
+            check_secret_strength("passwordpassword1").is_err(),
+            "a trivial word inside is no secret"
+        );
+        assert!(
+            check_secret_strength("x7#kQ2mZ9pL4v8nR").is_ok(),
+            "16 varied chars: ok"
+        );
+        assert!(
+            check_secret_strength("correct-horse-battery-staple").is_ok(),
+            "a long passphrase: ok"
+        );
     }
 
     #[test]

@@ -45,6 +45,14 @@ pub struct SyncReport {
 const MAX_ASSET_FILE: u64 = 24 * 1024 * 1024;
 const MAX_ASSET_TOTAL: u64 = 36 * 1024 * 1024;
 
+/// 0.6.0 (M3/M4): cap on received sync-metadata entries. The transport frame
+/// cap is 64 MiB and the smallest possible summary is ~300 bytes of JSON, so
+/// a frame at the cap carries at most ~200k entries — more than that is a
+/// protocol violation, refused by name (never a silent truncation). A
+/// legitimate vault never reaches it: the single-frame summaries hit the 64
+/// MiB transport cap first (chunked frames are planned work).
+const MAX_META_ENTRIES: usize = 200_000;
+
 /// Cap on the total payload (note contents + attached asset bytes) that ONE
 /// side streams in a single sync session. A large vault is thus split across
 /// several sessions: auto-sync re-runs on its interval and recomputes the
@@ -247,9 +255,97 @@ fn short_device_id(device: &str) -> String {
     device.get(..16).unwrap_or(device).to_string()
 }
 
+/// 0.6 (C1): verify a Hello / HelloAck identity claim. The checks, in
+/// order: the claimed id is a real device id (shape); the claim is SIGNED —
+/// a pre-0.6 peer is refused by name ("update it to sync"), its unsigned
+/// claim is exactly the hole; the claimed transport key is well-formed; the
+/// device is trusted; the signature verifies under the claimed id's OWN
+/// ed25519 key (the id IS the public key, so only the device can sign its
+/// claim); and TOFU — a device already pinned to a key may not present a
+/// different one (impostor, or a re-generated identity behind a kept id):
+/// `bind_x25519_pub` refuses and the session dies. Returns the claimed
+/// x25519 key (the initiator compares it to the transport key the
+/// handshake authenticated).
+fn verify_hello(trust: &TrustStore, hello: &Msg) -> anyhow::Result<[u8; 32]> {
+    let (device, name, hlc, assets, crdt, claimed_key_hex, sig_hex) = match hello {
+        Msg::Hello {
+            device,
+            name,
+            hlc,
+            assets,
+            crdt,
+            x25519_pub,
+            sig,
+        }
+        | Msg::HelloAck {
+            device,
+            name,
+            hlc,
+            assets,
+            crdt,
+            x25519_pub,
+            sig,
+        } => (device, name, hlc, *assets, *crdt, x25519_pub, sig),
+        other => anyhow::bail!("expected Hello or HelloAck, got {other:?}"),
+    };
+    if !spidernotes_core::vault::is_valid_device_id(device) {
+        anyhow::bail!("invalid device id {device:?} in Hello");
+    }
+    if claimed_key_hex.is_empty() || sig_hex.is_empty() {
+        anyhow::bail!(
+            "peer {name} runs SpiderNotes older than 0.6 — update it to sync \
+             (signed Hello required)"
+        );
+    }
+    let claimed: [u8; 32] = hex::decode(claimed_key_hex)
+        .ok()
+        .and_then(|b| b.try_into().ok())
+        .ok_or_else(|| anyhow::anyhow!("peer {name} sent a malformed x25519_pub"))?;
+    let sig: [u8; 64] = hex::decode(sig_hex)
+        .ok()
+        .and_then(|b| b.try_into().ok())
+        .ok_or_else(|| anyhow::anyhow!("peer {name} sent a malformed signature"))?;
+    if !trust.is_trusted(device) {
+        anyhow::bail!("device {device} is not trusted; approve it in settings first");
+    }
+    let payload = spidernotes_core::identity::hello_sig_payload(
+        device, name, hlc, &claimed, assets, crdt,
+    );
+    if !spidernotes_core::identity::verify_hello_sig(device, &payload, &sig) {
+        anyhow::bail!(
+            "peer {name} claims device {device} but the Hello signature does not \
+             verify — possible impersonation"
+        );
+    }
+    trust.bind_x25519_pub(device, claimed_key_hex)?;
+    Ok(claimed)
+}
+
+/// Build the signed identity binding for an outgoing Hello / HelloAck: the
+/// sender's id, name, clock and transport key, signed under its own device
+/// key (0.6 C1).
+fn signed_hello_fields(
+    identity: &DeviceIdentity,
+    hlc: &spidernotes_core::Hlc,
+    assets: bool,
+    crdt: bool,
+) -> (String, String) {
+    let payload = spidernotes_core::identity::hello_sig_payload(
+        &identity.id,
+        &identity.name,
+        hlc,
+        &identity.x25519_public,
+        assets,
+        crdt,
+    );
+    let sig = identity.sign(&payload);
+    (hex::encode(identity.x25519_public), hex::encode(sig))
+}
+
 pub async fn sync_initiator<S>(
     stream: S,
     identity: &DeviceIdentity,
+    trust: &TrustStore,
     remote_pub: [u8; 32],
     vault: &mut Vault,
     download_media: bool,
@@ -261,26 +357,38 @@ where
     let mut ss = SecureStream::initiator(stream, identity, remote_pub).await?;
     let mut report = SyncReport::default();
 
+    let my_hlc = hello_hlc(vault);
+    let (my_key_hex, my_sig_hex) = signed_hello_fields(identity, &my_hlc, download_media, true);
     ss.send_frame(
         &Msg::Hello {
             device: identity.id.clone(),
             name: identity.name.clone(),
-            hlc: hello_hlc(vault),
+            hlc: my_hlc,
             // advertising the flag (not just "I understand the field") lets
             // the peer skip attaching blobs this side would refuse to store
             assets: download_media,
             crdt: true,
+            // 0.6 (C1): the signed identity binding
+            x25519_pub: my_key_hex,
+            sig: my_sig_hex,
         }
         .encode(),
     )
     .await?;
-    let (peer_assets, peer_crdt, peer_device) = match Msg::decode(&ss.recv_frame().await?)? {
-        Msg::HelloAck { device, name, hlc, assets, crdt } => {
-            // 0.5.9: the claimed device id must be a real id (64-hex) BEFORE
-            // it becomes the shared-record key (short_device_id below) — a
-            // non-conforming string is foreign input, not a device.
-            if !spidernotes_core::vault::is_valid_device_id(&device) {
-                anyhow::bail!("peer {name} sent an invalid device id {device:?} in HelloAck");
+    let ack = Msg::decode(&ss.recv_frame().await?)?;
+    // 0.6 (C1): the ack must PROVE the claimed id — signed under it, from
+    // a trusted device, and the transport key it proved must be the one the
+    // handshake authenticated. A poisoned mDNS / roster entry can no longer
+    // redirect this vault to an impostor: the impostor cannot sign the
+    // trusted device's claim.
+    let claimed = verify_hello(trust, &ack)?;
+    let (peer_assets, peer_crdt, peer_device) = match ack {
+        Msg::HelloAck { device, name, hlc, assets, crdt, .. } => {
+            if claimed != remote_pub {
+                anyhow::bail!(
+                    "peer {name} proved a transport key different from the one \
+                     this session connected to — refusing"
+                );
             }
             warn_clock_skew(&name, &hlc);
             report.peer_name = name;
@@ -292,6 +400,15 @@ where
     let peer_short = short_device_id(&peer_device);
 
     let my_summaries = vault.notes();
+    // 0.6.0 (M3/M4): our own frame must fit the cap we enforce on peers —
+    // fail here with a clear local error instead of letting the peer refuse
+    // the session.
+    if my_summaries.len() > MAX_META_ENTRIES {
+        anyhow::bail!(
+            "vault holds {} notes — over the {MAX_META_ENTRIES} entry sync cap",
+            my_summaries.len()
+        );
+    }
     ss.send_frame(
         &Msg::Summaries {
             summaries: my_summaries.clone(),
@@ -300,7 +417,16 @@ where
     )
     .await?;
     let their_summaries = match Msg::decode(&ss.recv_frame().await?)? {
-        Msg::Summaries { summaries } => summaries,
+        Msg::Summaries { summaries } => {
+            // 0.6.0 (M3/M4): a named refusal, never a silent truncation
+            if summaries.len() > MAX_META_ENTRIES {
+                anyhow::bail!(
+                    "peer sent {} summaries — over the {MAX_META_ENTRIES} entry cap; refusing",
+                    summaries.len()
+                );
+            }
+            summaries
+        }
         other => anyhow::bail!("expected Summaries, got {other:?}"),
     };
 
@@ -315,10 +441,19 @@ where
                 .encode(),
             )
             .await?;
-            match Msg::decode(&ss.recv_frame().await?)? {
-                Msg::CrdtState { notes } => notes.into_iter().map(|n| (n.uuid, n)).collect(),
-                other => anyhow::bail!("expected CrdtState, got {other:?}"),
+        match Msg::decode(&ss.recv_frame().await?)? {
+            Msg::CrdtState { notes } => {
+                // 0.6.0 (M3/M4): a named refusal, never a silent truncation
+                if notes.len() > MAX_META_ENTRIES {
+                    anyhow::bail!(
+                        "peer sent {} CRDT states — over the {MAX_META_ENTRIES} entry cap; refusing",
+                        notes.len()
+                    );
+                }
+                notes.into_iter().map(|n| (n.uuid, n)).collect()
             }
+            other => anyhow::bail!("expected CrdtState, got {other:?}"),
+        }
         } else {
             std::collections::HashMap::new()
         };
@@ -426,9 +561,43 @@ where
     report.sent = sent;
 
     // receive peer delta
+    // 0.6.0 (M3/M4): mirror the sender's session budget on the receive side
+    // — a peer may not push more note content into one session than a
+    // legitimate sender would. The first note always lands (the sender's
+    // progress guarantee lets a single oversized note through); everything
+    // after counts against max_payload. Checked BEFORE applying: a flood
+    // must not reach the disk.
+    let mut recv_notes = 0usize;
+    let mut recv_bytes: u64 = 0;
     loop {
         match Msg::decode(&ss.recv_frame().await?)? {
             Msg::Note { update } => {
+                let payload: u64 = update
+                    .content
+                    .as_ref()
+                    .map(|c| c.len() as u64)
+                    .unwrap_or(0)
+                    + update
+                        .crdt
+                        .as_ref()
+                        .map(|c| c.len() as u64)
+                        .unwrap_or(0)
+                    + update
+                        .assets
+                        .as_ref()
+                        .map(|a| a.iter().map(|b| b.b64.len() as u64).sum::<u64>())
+                        .unwrap_or(0);
+                if recv_notes > 0 && recv_bytes + payload > max_payload {
+                    anyhow::bail!(
+                        "peer {} exceeded the {} byte receive budget ({} bytes in {} notes) — refusing",
+                        report.peer_name,
+                        max_payload,
+                        recv_bytes,
+                        recv_notes
+                    );
+                }
+                recv_notes += 1;
+                recv_bytes += payload;
                 let applied = vault.apply_update_peer(
                     &update,
                     &report.peer_name,
@@ -468,22 +637,20 @@ where
     let mut ss = SecureStream::accept(stream, identity).await?;
     let mut report = SyncReport::default();
 
-    let (peer_assets, peer_crdt, peer_device) = match Msg::decode(&ss.recv_frame().await?)? {
-        Msg::Hello { device, name, hlc, assets, crdt } => {
-            // 0.5.9: validate the claimed id format BEFORE the trust check —
-            // the id becomes the shared-record key (short_device_id below),
-            // and a non-conforming string is foreign input, trusted or not.
-            if !spidernotes_core::vault::is_valid_device_id(&device) {
-                let msg = format!("device id {device:?} is not a valid device id");
-                let _ = ss.send_frame(&Msg::Error { message: msg }.encode()).await;
-                anyhow::bail!("rejected invalid device id {device:?}");
-            }
+    let first = Msg::decode(&ss.recv_frame().await?)?;
+    // 0.6 (C1): the claim must be PROVED — see `verify_hello`. The unsigned
+    // claim is what let any LAN peer clone a trusted device id and walk off
+    // with the vault: in Noise_XK the responder never sees the initiator's
+    // transport key, so the signature is the only identity proof this side
+    // ever had.
+    if let Err(e) = verify_hello(trust, &first) {
+        let msg = e.to_string();
+        let _ = ss.send_frame(&Msg::Error { message: msg.clone() }.encode()).await;
+        anyhow::bail!("Hello rejected: {msg}");
+    }
+    let (peer_assets, peer_crdt, peer_device) = match first {
+        Msg::Hello { device, name, hlc, assets, crdt, .. } => {
             warn_clock_skew(&name, &hlc);
-            if !trust.is_trusted(&device) {
-                let msg = format!("device {device} is not trusted; approve it in settings first");
-                let _ = ss.send_frame(&Msg::Error { message: msg }.encode()).await;
-                anyhow::bail!("rejected untrusted device {device}");
-            }
             report.peer_name = name;
             (assets, crdt, device)
         }
@@ -491,20 +658,33 @@ where
     };
     // shared-record key: the peer's 16-char short id (HLC.device)
     let peer_short = short_device_id(&peer_device);
+    let ack_hlc = hello_hlc(vault);
+    let (ack_key_hex, ack_sig_hex) = signed_hello_fields(identity, &ack_hlc, download_media, true);
     ss.send_frame(
         &Msg::HelloAck {
             device: identity.id.clone(),
             name: identity.name.clone(),
-            hlc: hello_hlc(vault),
+            hlc: ack_hlc,
             assets: download_media,
             crdt: true,
+            x25519_pub: ack_key_hex,
+            sig: ack_sig_hex,
         }
         .encode(),
     )
     .await?;
 
     let their_summaries = match Msg::decode(&ss.recv_frame().await?)? {
-        Msg::Summaries { summaries } => summaries,
+        Msg::Summaries { summaries } => {
+            // 0.6.0 (M3/M4): a named refusal, never a silent truncation
+            if summaries.len() > MAX_META_ENTRIES {
+                anyhow::bail!(
+                    "peer sent {} summaries — over the {MAX_META_ENTRIES} entry cap; refusing",
+                    summaries.len()
+                );
+            }
+            summaries
+        }
         other => anyhow::bail!("expected Summaries, got {other:?}"),
     };
     // heal stale merge bases before computing (and sending) anything: the
@@ -514,6 +694,15 @@ where
     // version — from then on the note merges normally again
     vault.clear_forced_adopted(&their_summaries);
     let my_summaries = vault.notes();
+    // 0.6.0 (M3/M4): our own frame must fit the cap we enforce on peers —
+    // fail here with a clear local error instead of letting the peer refuse
+    // the session.
+    if my_summaries.len() > MAX_META_ENTRIES {
+        anyhow::bail!(
+            "vault holds {} notes — over the {MAX_META_ENTRIES} entry sync cap",
+            my_summaries.len()
+        );
+    }
     ss.send_frame(
         &Msg::Summaries {
             summaries: my_summaries.clone(),
@@ -526,7 +715,16 @@ where
     let peer_states: std::collections::HashMap<spidernotes_core::Uuid, spidernotes_core::crdt::NoteState> =
         if peer_crdt {
             let peer_notes = match Msg::decode(&ss.recv_frame().await?)? {
-                Msg::CrdtState { notes } => notes,
+                Msg::CrdtState { notes } => {
+                    // 0.6.0 (M3/M4): a named refusal, never a silent truncation
+                    if notes.len() > MAX_META_ENTRIES {
+                        anyhow::bail!(
+                            "peer sent {} CRDT states — over the {MAX_META_ENTRIES} entry cap; refusing",
+                            notes.len()
+                        );
+                    }
+                    notes
+                }
                 other => anyhow::bail!("expected CrdtState, got {other:?}"),
             };
             ss.send_frame(
@@ -625,9 +823,39 @@ where
     ss.send_frame(&Msg::Done.encode()).await?;
     report.sent = sent;
 
+    // 0.6.0 (M3/M4): mirror the sender's session budget on the receive side
+    // (see sync_initiator for the full reasoning).
+    let mut recv_notes = 0usize;
+    let mut recv_bytes: u64 = 0;
     loop {
         match Msg::decode(&ss.recv_frame().await?)? {
             Msg::Note { update } => {
+                let payload: u64 = update
+                    .content
+                    .as_ref()
+                    .map(|c| c.len() as u64)
+                    .unwrap_or(0)
+                    + update
+                        .crdt
+                        .as_ref()
+                        .map(|c| c.len() as u64)
+                        .unwrap_or(0)
+                    + update
+                        .assets
+                        .as_ref()
+                        .map(|a| a.iter().map(|b| b.b64.len() as u64).sum::<u64>())
+                        .unwrap_or(0);
+                if recv_notes > 0 && recv_bytes + payload > max_payload {
+                    anyhow::bail!(
+                        "peer {} exceeded the {} byte receive budget ({} bytes in {} notes) — refusing",
+                        report.peer_name,
+                        max_payload,
+                        recv_bytes,
+                        recv_notes
+                    );
+                }
+                recv_notes += 1;
+                recv_bytes += payload;
                 let applied = vault.apply_update_peer(
                     &update,
                     &report.peer_name,
@@ -665,6 +893,7 @@ where
 pub async fn capped_initiator<S>(
     stream: S,
     identity: &DeviceIdentity,
+    trust: &TrustStore,
     remote_pub: [u8; 32],
     vault: &mut Vault,
     timeout: Duration,
@@ -678,6 +907,7 @@ where
         sync_initiator(
             stream,
             identity,
+            trust,
             remote_pub,
             vault,
             download_media,
@@ -775,7 +1005,7 @@ pub fn spawn_responder(
 mod tests {
     use super::*;
     use crate::transport::SyncListener;
-    use spidernotes_core::{DeviceIdentity, Vault};
+    use spidernotes_core::{DeviceIdentity, Hlc, NoteUpdate, Vault};
     use std::net::SocketAddr;
     use uuid::Uuid;
 
@@ -814,6 +1044,10 @@ mod tests {
         // B is the responder: it must trust A for the sync to proceed.
         let trust_b = TrustStore::memory();
         trust_b.add(&identity_a.id, &identity_a.name).unwrap();
+        // 0.6 (C1): the initiator verifies the HelloAck under the claimed
+        // id — it must trust B too.
+        let trust_a = TrustStore::memory();
+        trust_a.add(&identity_b.id, &identity_b.name).unwrap();
 
         let server_task = tokio::spawn(async move {
             let stream = listener.accept().await.unwrap();
@@ -834,6 +1068,7 @@ mod tests {
     let report_a = sync_initiator(
         tokio::net::TcpStream::connect(addr).await.unwrap(),
         &identity_a,
+        &trust_a,
         pub_b,
         a,
         true,
@@ -862,6 +1097,8 @@ mod tests {
         let b_clone = b.clone();
         let trust_b = TrustStore::memory();
         trust_b.add(&identity_a.id, &identity_a.name).unwrap();
+        let trust_a = TrustStore::memory();
+        trust_a.add(&identity_b.id, &identity_b.name).unwrap();
 
         let server_task = tokio::spawn(async move {
             let stream = listener.accept().await.unwrap();
@@ -882,6 +1119,7 @@ mod tests {
         let report_a = sync_initiator(
             tokio::net::TcpStream::connect(addr).await.unwrap(),
             &identity_a,
+            &trust_a,
             pub_b,
             a,
             dl_a,
@@ -1158,6 +1396,8 @@ mod tests {
         let pub_b = identity_b.x25519_public;
         let trust_b = TrustStore::memory();
         trust_b.add(&identity_a.id, &identity_a.name).unwrap();
+        let trust_a = TrustStore::memory();
+        trust_a.add(&identity_b.id, &identity_b.name).unwrap();
 
         let server_task = tokio::spawn(async move {
             let stream = listener.accept().await.unwrap();
@@ -1176,6 +1416,7 @@ mod tests {
         let _ = sync_initiator(
             tokio::net::TcpStream::connect(addr).await.unwrap(),
             &identity_a,
+            &trust_a,
             pub_b,
             &mut vault_a,
             true,
@@ -1231,7 +1472,7 @@ mod tests {
         let deleted = vault_a.delete_folder("f").unwrap();
         assert_eq!(deleted.len(), 1);
 
-        let (_ra2, _rb2, mut vault_b) = sync_once(&mut vault_a, &mut vault_b).await;
+        let (_ra2, _rb2, vault_b) = sync_once(&mut vault_a, &mut vault_b).await;
         assert!(vault_b.get(&s.uuid).unwrap().deleted);
         assert!(!env_b.dir.join("f/a.md").exists());
         // the emptied dir is kept on the receiver (empty folders are
@@ -1253,8 +1494,10 @@ mod tests {
         let identity_a = vault_a.device().clone();
         let identity_b = vault_b.device().clone();
         let pub_b = identity_b.x25519_public;
-        // B does NOT trust A.
+        // B does NOT trust A. (A trusts B — the rejection below is B's.)
         let trust_b = TrustStore::memory();
+        let trust_a = TrustStore::memory();
+        trust_a.add(&identity_b.id, &identity_b.name).unwrap();
 
         let server_task = tokio::spawn(async move {
             let stream = listener.accept().await.unwrap();
@@ -1273,6 +1516,7 @@ mod tests {
         let res_a = sync_initiator(
             tokio::net::TcpStream::connect(addr).await.unwrap(),
             &identity_a,
+            &trust_a,
             pub_b,
             &mut vault_a,
             true,
@@ -1309,11 +1553,13 @@ mod tests {
         });
 
         let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        let trust_a = TrustStore::memory();
         let res = tokio::time::timeout(
             std::time::Duration::from_secs(5),
             sync_initiator(
                 tokio::net::TcpStream::connect(addr).await.unwrap(),
                 &identity_a,
+                &trust_a,
                 [0u8; 32], // key value irrelevant: the point is the EOF
                 &mut vault_a,
                 true,
@@ -1418,6 +1664,8 @@ mod tests {
         let b_clone = b.clone();
         let trust_b = TrustStore::memory();
         trust_b.add(&identity_a.id, &identity_a.name).unwrap();
+        let trust_a = TrustStore::memory();
+        trust_a.add(&identity_b.id, &identity_b.name).unwrap();
 
         let server_task = tokio::spawn(async move {
             let stream = listener.accept().await.unwrap();
@@ -1438,6 +1686,7 @@ mod tests {
         let report_a = sync_initiator(
             tokio::net::TcpStream::connect(addr).await.unwrap(),
             &identity_a,
+            &trust_a,
             pub_b,
             a,
             true,
@@ -1532,6 +1781,8 @@ mod tests {
         let b_clone = b.clone();
         let trust_b = TrustStore::memory();
         trust_b.add(&identity_a.id, &identity_a.name).unwrap();
+        let trust_a = TrustStore::memory();
+        trust_a.add(&identity_b.id, &identity_b.name).unwrap();
 
         let server_task = tokio::spawn(async move {
             let stream = listener.accept().await.unwrap();
@@ -1552,6 +1803,7 @@ mod tests {
         let _ra = sync_initiator(
             tokio::net::TcpStream::connect(addr).await.unwrap(),
             &identity_a,
+            &trust_a,
             pub_b,
             a,
             true,
@@ -2199,6 +2451,10 @@ mod tests {
                 hlc: spidernotes_core::Hlc::now("attacker"),
                 assets: true,
                 crdt: true,
+                // 0.6 (C1): the shape check fires BEFORE the signature
+                // check — a malformed id is refused whatever it claims
+                x25519_pub: String::new(),
+                sig: String::new(),
             }
             .encode(),
         )
@@ -2244,6 +2500,8 @@ mod tests {
                     hlc: spidernotes_core::Hlc::now("mock"),
                     assets: true,
                     crdt: true,
+                    x25519_pub: String::new(),
+                    sig: String::new(),
                 }
                 .encode(),
             )
@@ -2254,9 +2512,11 @@ mod tests {
         let stream = tokio::net::TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], port)))
             .await
             .unwrap();
+        let trust_a = TrustStore::memory();
         let res = sync_initiator(
             stream,
             &identity_a,
+            &trust_a,
             pub_m,
             &mut a,
             true,
@@ -2368,6 +2628,601 @@ mod tests {
             receive_assets(&mut v, &u, false, true).unwrap(),
             1,
             "a verified same version stores the assets"
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // 0.6 (C1): the Hello identity claim must be SIGNED by the device id
+    // it claims. The Noise_XK responder never sees the initiator's static
+    // key, and the trust check ran on the unsigned `device` claim: any LAN
+    // peer could complete a handshake and walk off with the vault by
+    // claiming a trusted device id.
+    // ------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn unsigned_hello_cloning_a_trusted_id_is_rejected() {
+        let identity_a = DeviceIdentity::generate("c1-a").unwrap(); // trusted by B, never connects
+        let (_env_b, mut vault_b) = Env::new("c1-b");
+        vault_b.write("secret.md", "B's private notes").unwrap();
+        let identity_b = vault_b.device().clone();
+        let identity_x = DeviceIdentity::generate("c1-x").unwrap(); // the attacker
+        let pub_b = identity_b.x25519_public;
+
+        let trust_b = TrustStore::memory();
+        trust_b.add(&identity_a.id, &identity_a.name).unwrap(); // B trusts A — not X
+
+        let listener = SyncListener::bind_ephemeral().await.unwrap();
+        let port = listener.port();
+        let responder = tokio::spawn(async move {
+            let stream = listener.accept().await.unwrap();
+            let r = sync_responder(
+                stream,
+                &identity_b,
+                &mut vault_b,
+                &trust_b,
+                true,
+                DEFAULT_MAX_SESSION_PAYLOAD,
+            )
+            .await;
+            (r, vault_b)
+        });
+
+        // The attacker connects and handshakes with B's real key: in XK the
+        // initiator proves NOTHING — any TCP peer completes this.
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut x = SecureStream::initiator(tcp, &identity_x, pub_b)
+            .await
+            .expect("the attacker completes the Noise handshake");
+        // a LEGACY (pre-0.6) Hello cloning A's trusted device id: no
+        // binding fields at all — the format a 0.5 attacker sends
+        x.send_frame(
+            &Msg::Hello {
+                device: identity_a.id.clone(),
+                name: identity_a.name.clone(),
+                hlc: spidernotes_core::Hlc::now(identity_a.short_id()),
+                assets: false,
+                crdt: false,
+                x25519_pub: String::new(),
+                sig: String::new(),
+            }
+            .encode(),
+        )
+        .await
+        .unwrap();
+
+        let first = tokio::time::timeout(Duration::from_secs(5), x.recv_frame())
+            .await
+            .expect("the responder must answer")
+            .expect("the responder must not drop silently");
+        match Msg::decode(&first).unwrap() {
+            Msg::Error { message } => assert!(
+                message.contains("update"),
+                "a legacy peer must be told to update, got: {message:?}"
+            ),
+            // refused — the only acceptable answer
+            other => panic!(
+                "C1: B answered a LEGACY Hello cloning a trusted id with {other:?} — \
+                 the vault is one frame away"
+            ),
+        }
+        // the session must have failed and B's note must still be B's
+        let (r, vault_b) = responder.await.unwrap();
+        assert!(r.is_err(), "the responder must reject the cloning session");
+        assert_eq!(vault_b.live_notes().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn hello_signed_by_an_impostor_is_rejected() {
+        // C1 (responder side, signed variant): the attacker does NOT send a
+        // legacy frame — it signs the claim with ITS OWN key but names a
+        // trusted device. The signature must verify under the CLAIMED id's
+        // public key (the id IS the key): the impostor's signature does not.
+        let identity_a = DeviceIdentity::generate("c1s-a").unwrap(); // trusted by B
+        let (_env_b, mut vault_b) = Env::new("c1s-b");
+        vault_b.write("secret.md", "B's private notes").unwrap();
+        let identity_b = vault_b.device().clone();
+        let identity_x = DeviceIdentity::generate("c1s-x").unwrap(); // the attacker
+        let pub_b = identity_b.x25519_public;
+
+        let trust_b = TrustStore::memory();
+        trust_b.add(&identity_a.id, &identity_a.name).unwrap();
+
+        let listener = SyncListener::bind_ephemeral().await.unwrap();
+        let port = listener.port();
+        let responder = tokio::spawn(async move {
+            let stream = listener.accept().await.unwrap();
+            let r = sync_responder(
+                stream,
+                &identity_b,
+                &mut vault_b,
+                &trust_b,
+                true,
+                DEFAULT_MAX_SESSION_PAYLOAD,
+            )
+            .await;
+            (r, vault_b)
+        });
+
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut x = SecureStream::initiator(tcp, &identity_x, pub_b)
+            .await
+            .expect("the attacker completes the Noise handshake");
+        // the impostor's claim: A's id, the impostor's transport key, signed
+        // by the impostor — every field the victim will rebuild the payload
+        // from is exactly what the impostor signed
+        let hlc = spidernotes_core::Hlc::now(identity_a.short_id());
+        let payload = spidernotes_core::identity::hello_sig_payload(
+            &identity_a.id,
+            &identity_a.name,
+            &hlc,
+            &identity_x.x25519_public,
+            false,
+            false,
+        );
+        let sig = identity_x.sign(&payload);
+        x.send_frame(
+            &Msg::Hello {
+                device: identity_a.id.clone(),
+                name: identity_a.name.clone(),
+                hlc,
+                assets: false,
+                crdt: false,
+                x25519_pub: hex::encode(identity_x.x25519_public),
+                sig: hex::encode(sig),
+            }
+            .encode(),
+        )
+        .await
+        .unwrap();
+
+        let first = tokio::time::timeout(Duration::from_secs(5), x.recv_frame())
+            .await
+            .expect("the responder must answer")
+            .expect("the responder must not drop silently");
+        match Msg::decode(&first).unwrap() {
+            Msg::Error { message } => assert!(
+                message.contains("impersonation") || message.contains("signature"),
+                "the rejection must name the forgery, got: {message:?}"
+            ),
+            other => panic!(
+                "C1: B accepted an impostor-signed Hello claiming a trusted id: {other:?}"
+            ),
+        }
+        let (r, vault_b) = responder.await.unwrap();
+        assert!(r.is_err(), "the responder must reject the forged session");
+        assert_eq!(vault_b.live_notes().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn initiator_rejects_a_spoofed_hello_ack() {
+        // C1 (initiator side): the app connects to the x25519 key advertised
+        // for a device id (mDNS TXT / relay roster — both spoofable). A
+        // victim trusting B was pointed at an attacker X advertising X's key
+        // for B's id; the HelloAck claimed B's trusted id unsigned, and the
+        // victim streamed its summaries + notes to X.
+        let (_env_a, mut vault_a) = Env::new("c1i-a");
+        vault_a.write("secret.md", "A's private notes").unwrap();
+        let identity_a = vault_a.device().clone();
+        let identity_b = DeviceIdentity::generate("c1i-b").unwrap(); // the real B (absent)
+        let identity_x = DeviceIdentity::generate("c1i-x").unwrap(); // the attacker
+        let pub_x = identity_x.x25519_public;
+        // A trusts B (the id), not X — the proof must come from the
+        // signature, which X cannot forge.
+        let trust_a = TrustStore::memory();
+        trust_a.add(&identity_b.id, &identity_b.name).unwrap();
+
+        let listener = SyncListener::bind_ephemeral().await.unwrap();
+        let port = listener.port();
+        let attacker = tokio::spawn(async move {
+            let stream = listener.accept().await.unwrap();
+            let mut ss = SecureStream::accept(stream, &identity_x).await.unwrap();
+            // read the victim's Hello first (a real responder does), then
+            // answer with the spoofed HelloAck: B's trusted id, claimed by
+            // X — and SIGNED by X (the pre-0.6 victim accepted the unsigned
+            // claim; the signed one must still fail: the signature verifies
+            // under the CLAIMED id's key, which X does not hold)
+            let _ = ss.recv_frame().await;
+            let hlc = spidernotes_core::Hlc::now(identity_b.short_id());
+            let payload = spidernotes_core::identity::hello_sig_payload(
+                &identity_b.id,
+                &identity_b.name,
+                &hlc,
+                &identity_x.x25519_public,
+                false,
+                false,
+            );
+            let sig = identity_x.sign(&payload);
+            let _ = ss
+                .send_frame(
+                    &Msg::HelloAck {
+                        device: identity_b.id.clone(),
+                        name: identity_b.name.clone(),
+                        hlc,
+                        assets: false,
+                        crdt: false,
+                        x25519_pub: hex::encode(identity_x.x25519_public),
+                        sig: hex::encode(sig),
+                    }
+                    .encode(),
+                )
+                .await;
+            // the victim must NOT stream its summaries to an unproved peer
+            if let Ok(Ok(frame)) =
+                tokio::time::timeout(Duration::from_secs(5), ss.recv_frame()).await
+            {
+                match Msg::decode(&frame).unwrap() {
+                    Msg::Summaries { .. } | Msg::Note { .. } => {
+                        panic!("C1: the victim streamed its vault to a spoofed HelloAck");
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        // discovery is poisoned: "B" is at the ATTACKER's address with the
+        // ATTACKER's key
+        let res = sync_initiator(
+            tokio::net::TcpStream::connect(addr).await.unwrap(),
+            &identity_a,
+            &trust_a,
+            pub_x,
+            &mut vault_a,
+            true,
+            DEFAULT_MAX_SESSION_PAYLOAD,
+        )
+        .await;
+        assert!(
+            res.is_err(),
+            "the initiator must refuse a peer that does not prove the trusted id"
+        );
+        attacker.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn initiator_refuses_a_pre_06_peer() {
+        // C1 (initiator side, legacy variant): the responder is a pre-0.6
+        // device — its HelloAck carries no binding fields. The victim must
+        // refuse by name ("update it to sync"), not stream its vault.
+        let (_env_a, mut vault_a) = Env::new("c1l-a");
+        vault_a.write("secret.md", "A's private notes").unwrap();
+        let identity_a = vault_a.device().clone();
+        let identity_b = DeviceIdentity::generate("c1l-b").unwrap();
+        let pub_b = identity_b.x25519_public;
+        let trust_a = TrustStore::memory();
+        trust_a.add(&identity_b.id, &identity_b.name).unwrap();
+
+        let listener = SyncListener::bind_ephemeral().await.unwrap();
+        let port = listener.port();
+        let legacy = tokio::spawn(async move {
+            let stream = listener.accept().await.unwrap();
+            let mut ss = SecureStream::accept(stream, &identity_b).await.unwrap();
+            let _ = ss.recv_frame().await;
+            let _ = ss
+                .send_frame(
+                    &Msg::HelloAck {
+                        device: identity_b.id.clone(),
+                        name: identity_b.name.clone(),
+                        hlc: spidernotes_core::Hlc::now(identity_b.short_id()),
+                        assets: false,
+                        crdt: false,
+                        // a pre-0.6 frame: no binding fields at all
+                        x25519_pub: String::new(),
+                        sig: String::new(),
+                    }
+                    .encode(),
+                )
+                .await;
+            if let Ok(Ok(frame)) =
+                tokio::time::timeout(Duration::from_secs(5), ss.recv_frame()).await
+            {
+                match Msg::decode(&frame).unwrap() {
+                    Msg::Summaries { .. } | Msg::Note { .. } => {
+                        panic!("C1: the victim streamed its vault to a pre-0.6 peer");
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        let res = sync_initiator(
+            tokio::net::TcpStream::connect(addr).await.unwrap(),
+            &identity_a,
+            &trust_a,
+            pub_b,
+            &mut vault_a,
+            true,
+            DEFAULT_MAX_SESSION_PAYLOAD,
+        )
+        .await;
+        let err = res.expect_err("a pre-0.6 peer must be refused").to_string();
+        assert!(
+            err.contains("update"),
+            "the refusal must say why, got: {err:?}"
+        );
+        legacy.await.unwrap();
+    }
+
+    // --- 0.6.0 (M3/M4): a peer must not be able to pour unbounded metadata
+    // or note content into a session. The caps are named errors, never a
+    // silent truncation.
+
+    fn tiny_summary(i: u128) -> NoteSummary {
+        NoteSummary {
+            uuid: Uuid::from_u128(i),
+            path: format!("n{i}.md"),
+            hlc: Hlc::from_parts(1, 0, "mal".into()),
+            hash: "h".into(),
+            deleted: false,
+            title: String::new(),
+            preview: String::new(),
+            encrypted: false,
+            assets: Vec::new(),
+            base_hash: None,
+        }
+    }
+
+    fn tiny_state(i: u128) -> spidernotes_core::crdt::NoteState {
+        spidernotes_core::crdt::NoteState {
+            uuid: Uuid::from_u128(i),
+            sv: Vec::new(),
+            seed_hash: None,
+        }
+    }
+
+    // Complete the Hello with a validly signed HelloAck (the C1 checks
+    // demand one), then the stream goes off-protocol.
+    async fn malicious_ack(ss: &mut SecureStream<TcpStream>, mal: &DeviceIdentity, crdt: bool) {
+        let _hello = Msg::decode(&ss.recv_frame().await.unwrap()).unwrap();
+        let hlc = Hlc::from_parts(spidernotes_core::hlc::now_ms(), 0, mal.id.clone());
+        let (key_hex, sig_hex) = signed_hello_fields(mal, &hlc, false, crdt);
+        ss.send_frame(
+            &Msg::HelloAck {
+                device: mal.id.clone(),
+                name: mal.name.clone(),
+                hlc,
+                assets: false,
+                crdt,
+                x25519_pub: key_hex,
+                sig: sig_hex,
+            }
+            .encode(),
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn oversized_summaries_are_refused_with_a_named_error() {
+        let (_env, mut a) = Env::new("m3-summaries");
+        let identity_a = a.device().clone();
+        let trust_a = TrustStore::memory();
+        let mal = DeviceIdentity::generate("mal").unwrap();
+        let mal_pub = mal.x25519_public;
+        trust_a.add(&mal.id, &mal.name).unwrap();
+        let listener = SyncListener::bind_ephemeral().await.unwrap();
+        let port = listener.port();
+
+        let mal_task = tokio::spawn(async move {
+            let stream = listener.accept().await.unwrap();
+            let mut ss = SecureStream::accept(stream, &mal).await.unwrap();
+            malicious_ack(&mut ss, &mal, true).await;
+            // A's (tiny) summaries
+            let _mine = Msg::decode(&ss.recv_frame().await.unwrap()).unwrap();
+            // the flood: exactly one entry over the cap
+            let big: Vec<NoteSummary> =
+                (0..=(MAX_META_ENTRIES as u128)).map(tiny_summary).collect();
+            ss.send_frame(&Msg::Summaries { summaries: big }.encode())
+                .await
+                .unwrap();
+            // hang up
+        });
+
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        let err = sync_initiator(
+            TcpStream::connect(addr).await.unwrap(),
+            &identity_a,
+            &trust_a,
+            mal_pub,
+            &mut a,
+            false,
+            DEFAULT_MAX_SESSION_PAYLOAD,
+        )
+        .await
+        .expect_err("a peer sending more than the cap of summaries must be refused");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("cap"),
+            "the refusal must name the entry cap, got: {msg}"
+        );
+        mal_task.abort();
+    }
+
+    #[tokio::test]
+    async fn oversized_crdt_state_is_refused_with_a_named_error() {
+        let (_env, mut a) = Env::new("m3-crdtstate");
+        let identity_a = a.device().clone();
+        let trust_a = TrustStore::memory();
+        let mal = DeviceIdentity::generate("mal").unwrap();
+        let mal_pub = mal.x25519_public;
+        trust_a.add(&mal.id, &mal.name).unwrap();
+        let listener = SyncListener::bind_ephemeral().await.unwrap();
+        let port = listener.port();
+
+        let mal_task = tokio::spawn(async move {
+            let stream = listener.accept().await.unwrap();
+            let mut ss = SecureStream::accept(stream, &mal).await.unwrap();
+            malicious_ack(&mut ss, &mal, true).await;
+            let _mine = Msg::decode(&ss.recv_frame().await.unwrap()).unwrap();
+            // a legal, empty summaries frame — the flood comes with CrdtState
+            ss.send_frame(&Msg::Summaries { summaries: Vec::new() }.encode())
+                .await
+                .unwrap();
+            // A's (empty) crdt state frame
+            let _cs = Msg::decode(&ss.recv_frame().await.unwrap()).unwrap();
+            let big: Vec<spidernotes_core::crdt::NoteState> =
+                (0..=(MAX_META_ENTRIES as u128)).map(tiny_state).collect();
+            ss.send_frame(&Msg::CrdtState { notes: big }.encode())
+                .await
+                .unwrap();
+        });
+
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        let err = sync_initiator(
+            TcpStream::connect(addr).await.unwrap(),
+            &identity_a,
+            &trust_a,
+            mal_pub,
+            &mut a,
+            false,
+            DEFAULT_MAX_SESSION_PAYLOAD,
+        )
+        .await
+        .expect_err("a peer sending more than the cap of CRDT states must be refused");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("cap"),
+            "the refusal must name the entry cap, got: {msg}"
+        );
+        mal_task.abort();
+    }
+
+    fn flood_update(i: u128, mib: u64) -> NoteUpdate {
+        NoteUpdate {
+            uuid: Uuid::from_u128(i),
+            path: format!("flood{i}.md"),
+            hlc: Hlc::from_parts(spidernotes_core::hlc::now_ms(), 0, "mal".into()),
+            hash: None,
+            deleted: false,
+            content: Some("x".repeat((mib * 1024 * 1024) as usize)),
+            assets: None,
+            base_hash: None,
+            forced: false,
+            crdt: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn note_flood_beyond_the_receive_budget_is_refused() {
+        let (_env, mut a) = Env::new("m4-budget");
+        let identity_a = a.device().clone();
+        let trust_a = TrustStore::memory();
+        let mal = DeviceIdentity::generate("mal").unwrap();
+        let mal_pub = mal.x25519_public;
+        trust_a.add(&mal.id, &mal.name).unwrap();
+        let listener = SyncListener::bind_ephemeral().await.unwrap();
+        let port = listener.port();
+
+        let mal_task = tokio::spawn(async move {
+            let stream = listener.accept().await.unwrap();
+            let mut ss = SecureStream::accept(stream, &mal).await.unwrap();
+            malicious_ack(&mut ss, &mal, false).await;
+            let _mine = Msg::decode(&ss.recv_frame().await.unwrap()).unwrap();
+            ss.send_frame(&Msg::Summaries { summaries: Vec::new() }.encode())
+                .await
+                .unwrap();
+            // note 1: 10 MiB — the first note always lands (the sender's
+            // progress guarantee), even past the budget
+            ss.send_frame(&Msg::Note { update: flood_update(1, 10) }.encode())
+                .await
+                .unwrap();
+            // note 2: 10 MiB more — 20 MiB over the 16 MiB session budget
+            ss.send_frame(&Msg::Note { update: flood_update(2, 10) }.encode())
+                .await
+                .unwrap();
+            // drain the initiator's Done before hanging up: closing with an
+            // unread frame in the buffer makes the kernel send RST, which
+            // would tear the connection down before the peer reads the
+            // flood — hiding the named refusal behind a transport error
+            let _done = ss.recv_frame().await;
+        });
+
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        let err = sync_initiator(
+            TcpStream::connect(addr).await.unwrap(),
+            &identity_a,
+            &trust_a,
+            mal_pub,
+            &mut a,
+            false,
+            DEFAULT_MAX_SESSION_PAYLOAD,
+        )
+        .await
+        .expect_err("a peer flooding past the session budget must be refused");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("budget"),
+            "the refusal must name the receive budget, got: {msg}"
+        );
+        mal_task.abort();
+    }
+
+    #[tokio::test]
+    async fn responder_refuses_oversized_summaries() {
+        let (_env, mut b) = Env::new("m3-responder");
+        let identity_b = b.device().clone();
+        let b_pub = identity_b.x25519_public;
+        let trust_b = TrustStore::memory();
+        let mal = DeviceIdentity::generate("mal").unwrap();
+        trust_b.add(&mal.id, &mal.name).unwrap();
+        let listener = SyncListener::bind_ephemeral().await.unwrap();
+        let port = listener.port();
+
+        let responder_task = tokio::spawn(async move {
+            let stream = listener.accept().await.unwrap();
+            sync_responder(
+                stream,
+                &identity_b,
+                &mut b,
+                &trust_b,
+                false,
+                DEFAULT_MAX_SESSION_PAYLOAD,
+            )
+            .await
+            .map(|_| ())
+        });
+
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        let mut ss = SecureStream::initiator(
+            TcpStream::connect(addr).await.unwrap(),
+            &mal,
+            b_pub,
+        )
+        .await
+        .unwrap();
+        let hlc = Hlc::from_parts(spidernotes_core::hlc::now_ms(), 0, mal.id.clone());
+        let (key_hex, sig_hex) = signed_hello_fields(&mal, &hlc, false, true);
+        ss.send_frame(
+            &Msg::Hello {
+                device: mal.id.clone(),
+                name: mal.name.clone(),
+                hlc,
+                assets: false,
+                crdt: true,
+                x25519_pub: key_hex,
+                sig: sig_hex,
+            }
+            .encode(),
+        )
+        .await
+        .unwrap();
+        let _ack = Msg::decode(&ss.recv_frame().await.unwrap()).unwrap();
+        let big: Vec<NoteSummary> =
+            (0..=(MAX_META_ENTRIES as u128)).map(tiny_summary).collect();
+        ss.send_frame(&Msg::Summaries { summaries: big }.encode())
+            .await
+            .unwrap();
+        // hang up: the responder's pending read unblocks either way
+        drop(ss);
+
+        let res = responder_task.await.unwrap();
+        let msg = format!("{:#}", res.expect_err("the responder must refuse the flood"));
+        assert!(
+            msg.contains("cap"),
+            "the refusal must name the entry cap, got: {msg}"
         );
     }
 }

@@ -4,10 +4,13 @@ Local-first Markdown notes with peer-to-peer sync over your home network.
 No cloud, no server: notes are plain `.md` files in a folder you choose, and
 they sync directly between your devices.
 
-> **Security: trusted networks only (until 0.6).** Until 0.6 the app is meant
-> for trusted networks only. A device on the same network can impersonate a
-> trusted device and read or modify notes. Do not use on shared or public
-> Wi-Fi.
+> **Security: update every device and the relay server to 0.6.** The 0.5.x
+> "trusted networks only" caveat is lifted: peers now cryptographically prove
+> the device id they claim (a signed Hello bound to the transport key the
+> handshake authenticated), and the relay connection is wrapped in Noise_XX
+> with the relay's key pinned on first use. 0.5.x and 0.6 cannot mix on
+> either path — a 0.5.x peer is refused by name on the LAN and fails closed
+> through the relay — so update every device and the relay server together.
 
 > **Status: alpha.** Since v0.5.0 every known silent-data-loss path in the
 > sync engine is closed, and when the app is unsure which version of a note
@@ -92,6 +95,16 @@ Android.
    clients**: the first device that joins a room name creates it, devices
    with the same room name see each other, and a room is deleted
    automatically when its last member leaves.
+   The secret must clear a strength floor (≥16 characters, not one repeated
+   character, no trivial words — the server refuses to start on a weak one).
+   On first start the server persists its identity key
+   (`spidernotes-relay.key`, mode 0600; override with `--key-file`) and logs
+   its fingerprint; devices pin that key on first connection, so compare the
+   fingerprint once out of band if you can.
+
+   **Upgrading from 0.5.x? Replace the server binary too.** Every 0.6 client
+   speaks to the relay through a Noise_XX tunnel that a 0.5.x server cannot
+   parse — old and new never mix, they just fail closed.
 2. On each device open **Network & log** (the gear button) → **Server sync**:
    tick **Use sync server** and enter the server **Host**, **Port**, the
    **Room** name you want to be in, and the server **Secret**, then
@@ -132,10 +145,13 @@ directly, the direct connection is preferred.
   other's public keys. Direct connections always win when both paths exist.
 - **Transport** — plain TCP + a `Noise_XK` handshake
   (X25519 + ChaCha20-Poly1305 + SHA-256). Every session is end-to-end
-  encrypted and authenticated. Over the relay server the same encrypted
-  frames are forwarded as opaque payloads — the server only relays ciphertext
-  and never sees note content (the shared secret authenticates access via an
-  HMAC challenge and is never transmitted).
+  encrypted and authenticated. Over the relay server the client's whole
+  connection is wrapped in a `Noise_XX` tunnel first (the relay's key is
+  pinned on first use — its fingerprint is logged at startup, worth comparing
+  once out of band), and inside it the same `Noise_XK`-encrypted frames are
+  forwarded as opaque payloads: the server only relays ciphertext and never
+  sees note content or room metadata (the shared secret authenticates access
+  via an HMAC challenge and is never transmitted).
 - **Merge** — every note has a Hybrid Logical Clock (HLC) timestamp and a
   content hash. Divergent edits are combined with a three-way merge; when
   the app cannot decide which divergent version to keep, it records a
@@ -155,11 +171,15 @@ Full protocol specification: [`docs/protocol.md`](docs/protocol.md).
 
 - No third party ever sees your notes: sync is end-to-end encrypted. With the
   optional relay server, the server only forwards ciphertext between room
-  members — it cannot read notes and never learns the room secret.
+  members — it cannot read notes, room metadata, or the secret. The client
+  pins the relay's key on first connection (TOFU): a relay endpoint that
+  later swaps its key is refused, not silently trusted.
 - Notes can additionally be encrypted at rest per note (lock/unlock); the
   decryption key is held in memory only while the note is unlocked.
-- Trust is by device ID — always compare the full ID on both screens before
-  confirming.
+- Trust is by device ID — and since 0.6 a peer must cryptographically prove
+  the ID it claims (a signed Hello bound to its transport key), so a poisoned
+  discovery entry cannot impersonate a trusted device. Always compare the
+  full ID on both screens before confirming.
 - The vault folder and the device identity live on your machine only.
 
 ## Development

@@ -23,6 +23,18 @@ pub enum Msg {
         /// has no field — the session falls back to the whole-file path.
         #[serde(default)]
         crdt: bool,
+        /// 0.6 (C1): the sender's x25519 transport key (hex 32) and an
+        /// ed25519 signature over `hello_sig_payload(device, name, hlc,
+        /// x25519_pub, assets, crdt)` — under the private key of `device`
+        /// (the id IS its public key). Both empty = a pre-0.6 peer: the
+        /// session is refused ("update it to sync"). The unsigned claim is
+        /// what let any LAN peer clone a trusted device id and walk off
+        /// with the vault: the Noise_XK responder never sees the
+        /// initiator's transport key, so the signature is the only proof.
+        #[serde(default)]
+        x25519_pub: String,
+        #[serde(default)]
+        sig: String,
     },
     HelloAck {
         device: String,
@@ -33,6 +45,14 @@ pub enum Msg {
         assets: bool,
         #[serde(default)]
         crdt: bool,
+        /// 0.6 (C1): the same binding, advertised back — the initiator
+        /// verifies it under the claimed id and against the transport key
+        /// the handshake authenticated (a poisoned mDNS / roster entry
+        /// cannot redirect the vault to an impostor any more).
+        #[serde(default)]
+        x25519_pub: String,
+        #[serde(default)]
+        sig: String,
     },
     Summaries {
         summaries: Vec<NoteSummary>,
@@ -163,16 +183,37 @@ mod tests {
             hlc: Hlc::from_parts(1, 0, "d".into()),
             assets: true,
             crdt: true,
+            x25519_pub: "ab".repeat(32),
+            sig: "cd".repeat(64),
         };
         let back = Msg::decode(&m.encode()).unwrap();
-        assert!(matches!(back, Msg::Hello { .. }));
+        match back {
+            Msg::Hello { x25519_pub, sig, .. } => {
+                assert_eq!(x25519_pub, "ab".repeat(32));
+                assert_eq!(sig, "cd".repeat(64));
+            }
+            _ => panic!("expected Hello"),
+        }
         // an older peer's Hello has no `assets` field at all: it decodes as false
         let old = r#"{"t":"Hello","c":{"device":"d","name":"n","hlc":{"ms":1,"counter":0,"device":"d"}}}"#;
         let back: Msg = serde_json::from_str(old).unwrap();
         match back {
-            Msg::Hello { assets, .. } => assert!(!assets),
+            // 0.6 (C1): a pre-0.6 Hello carries NO binding fields — they
+            // decode as empty, and the agent refuses the session with a
+            // clear "update it to sync" instead of trusting the claim.
+            Msg::Hello { assets, x25519_pub, sig, .. } => {
+                assert!(!assets);
+                assert!(x25519_pub.is_empty());
+                assert!(sig.is_empty());
+            }
             _ => panic!("expected Hello"),
         }
+        // and a 0.6 message must still decode for a pre-0.6 peer (unknown
+        // fields are ignored): the wire stays backward-compatible, the
+        // POLICY (refuse legacy) lives in the agent
+        let new_json = serde_json::to_string(&m).unwrap();
+        let back: Msg = serde_json::from_str(&new_json).unwrap();
+        assert!(matches!(back, Msg::Hello { .. }));
     }
 
     #[test]

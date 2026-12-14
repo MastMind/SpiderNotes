@@ -3,6 +3,104 @@
 All notable changes to SpiderNotes are documented here. The format is grouped
 by release; within a release, items are grouped by theme.
 
+## [0.6.0] — Security audit closure: signed identities, a pinned Noise_XX relay tunnel, bounded sync, strict CSP
+
+> **Security advisory — please update every device and the relay server.**
+> 0.6 changes the wire protocol on both paths. On the LAN a peer must now
+> *prove* the device id it
+> claims: `Hello`/`HelloAck` carry an ed25519 signature over the whole claim,
+> bound to the x25519 transport key the Noise handshake authenticated, and the
+> receiver checks it against the trust store — a poisoned mDNS entry or roster
+> can no longer redirect your vault to an impostor. Through the relay, the
+> whole client connection is wrapped in Noise_XX and the client TOFU-pins the
+> relay's key. 0.5.x and 0.6 cannot mix on either path: on the LAN a pre-0.6
+> peer is refused **by name** ("update it to sync"); through the relay a 0.5.x
+> client never completes the Noise_XX handshake the 0.6 server requires — both
+> directions fail closed, never a partial sync. **Update every device and the
+> relay server together.** The 0.5.10 "trusted networks only" caveat is
+> lifted: both holes it named (device impersonation, unencrypted relay) are
+> closed.
+
+### Signed identities (C1)
+
+- `Hello`/`HelloAck` carry `assets`, `crdt`, `x25519_pub` and an ed25519
+  `sig` over the whole claim. The receiver verifies the signature under the
+  claimed id, requires the device to be trusted, and requires the proved
+  transport key to equal the one the Noise handshake authenticated
+  (`verify_hello`).
+- A pre-0.6 peer (empty signature) is refused by name — "update it to sync" —
+  not streamed a vault.
+
+### Relay hardening (H8, H9, G1–G3)
+
+- **Noise_XX wraps the whole client↔relay connection** (prologue
+  `SpiderNotes/relay/v1`): room metadata, the HMAC proof material and the
+  end-to-end sync frames inside it never cross the wire in the clear — an
+  observer sees one encrypted tunnel per client.
+- The relay persists its x25519 identity (`--key-file`, default
+  `spidernotes-relay.key`, mode 0600) and logs its fingerprint at start for
+  out-of-band comparison. Clients TOFU-pin the relay key
+  (`<app_data>/spidernotes/relay_pins`): a relay that changes its key later
+  looks like the spoofed endpoint it would be.
+- `Join` must claim the x25519 key the handshake proved (H8): a device id
+  already online with a different key is refused, and the Join claim is
+  cross-checked against the proved key before the room is entered.
+- `Join` carries the protocol version (G2): a different major is refused by
+  name — "protocol version mismatch: server speaks …, client sent … — update
+  both sides" — instead of failing obscurely. A 0.5.x client never reaches
+  `Join`: it cannot speak the tunnel the server requires first (fail-closed).
+- The room secret must clear a strength floor (G3: ≥16 chars, not one
+  repeated character, no trivial words): the server refuses to start and the
+  app refuses to save a weak one.
+
+### Sync integrity (H1, H2)
+
+- A "keep ours" resolution (`forced`) is honored only against a conflict that
+  is actually pending on the receiver; a stale forced flag can no longer
+  override an independent newer edit.
+- A three-way merge whose common ancestor cannot be verified (`base_hash`
+  disagreement or absence) never silently merges — it becomes a conflict.
+
+### Bounded sync (M3, M4)
+
+- Received sync metadata is capped at 200 000 entries (`Summaries`,
+  `CrdtState`); a peer over the cap is refused by name instead of burning
+  tens of seconds of CPU per frame. The cap sits at the boundary of a
+  legitimately framed peer: the transport's 64 MiB frame admits ~200k minimal
+  summaries, and a vault that large is already at the single-frame limit
+  (see Known limitations).
+- The receive side now mirrors the sender's 16 MiB per-session payload
+  budget: a peer cannot push unbounded note content into one session, and the
+  budget is checked **before** applying, so a flood never reaches the disk.
+  The first note always lands (the sender's progress guarantee).
+
+### App hardening (H10)
+
+- The webview runs under a strict Content-Security-Policy (was: none):
+  `script-src 'self'` (no inline scripts, no eval), restricted
+  `img`/`media`/`object`/`frame`/`font`/`connect` sources for the asset
+  protocol, blob media and the loopback media server, `base-uri` and
+  `form-action 'none'`.
+- The dead `marked`/`dompurify` frontend dependencies are removed — declared
+  but never imported; the live preview is a hand-rolled CodeMirror renderer
+  on `createElement`/`textContent`.
+- New gates: `app/scripts/check-security.mjs` (CI job `security-check`, also
+  gating the release build) and `app/scripts/check-csp.mjs` (headless
+  Chromium runs the real bundle under the real policy and fails on any CSP
+  violation).
+
+### Known limitations (carried forward)
+
+- The whole summary list still travels in **one** frame; a vault beyond
+  ~200k notes is refused by name. Splitting `Summaries` into chunks is
+  planned (carried from 0.5.4-era limitations).
+- **Per-peer merge bases** and **live in-editor remote merge** were tracked
+  for 0.6.0 by earlier sections but are carried forward again: this release
+  spent its scope on the security audit. Both remain conflict-safe as-is
+  (unverified bases always ask; the notes-changed path already merges
+  correctly). Re-tracked for 0.6.1.
+- The filesystem watcher (S5) and tombstone GC remain planned.
+
 ## [0.5.10] — Windows peer-path hardening + release hygiene
 
 > **Security advisory — please update.** Versions **≤ 0.5.8 are vulnerable**:

@@ -3,14 +3,14 @@
 //! management that lets the stock Noise_XK sync protocol run over the relay.
 
 use crate::relay::{
-    random_nonce, read_frame, room_proof, write_frame, RelayMsg, RelayOut, RelayShared,
-    RelayStream, RosterPeer,
+    encode, random_nonce, room_proof, RelayMsg, RelayOut, RelayShared, RelayStream, RosterPeer,
+    PROTOCOL_VERSION,
 };
+use crate::relay_tunnel::{initiator_handshake, PinStore, TunnelReader, TunnelWriter};
 use spidernotes_core::DeviceIdentity;
 use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 
@@ -59,45 +59,51 @@ pub struct ServerClient {
     /// frame that comes back to us). Servers may include the member in its
     /// own roster broadcasts, so this filter is the client-side guarantee.
     own_id: String,
-    rd: OwnedReadHalf,
-    wr: OwnedWriteHalf,
+    rd: TunnelReader,
+    wr: TunnelWriter,
 }
 
 impl ServerClient {
-    /// TCP-connect, JOIN + HMAC challenge/proof, return with the initial roster.
+    /// TCP-connect, Noise_XX handshake (H9: the relay authenticates with
+    /// its long-term key, TOFU-pinned per host; the device key is proven
+    /// to the relay), then JOIN + HMAC challenge/proof THROUGH the tunnel.
+    /// Return with the initial roster.
     pub async fn connect(
         addr: SocketAddr,
         room: &str,
         secret: &str,
         identity: &DeviceIdentity,
+        pins: &mut PinStore,
     ) -> anyhow::Result<(Self, Vec<RosterPeer>)> {
         let stream = TcpStream::connect(addr).await?;
         let _ = stream.set_nodelay(true);
-        let (mut rd, mut wr) = stream.into_split();
+        // H9: the WHOLE connection is Noise-wrapped before a single
+        // protocol byte — join metadata and the room-proof material never
+        // reach the wire in the clear, and a spoofed relay is refused.
+        let (mut rd, mut wr) =
+            initiator_handshake(stream, identity, pins, &addr.to_string()).await?;
 
         let nonce_c = random_nonce();
-        write_frame(
-            &mut wr,
-            &RelayMsg::Join {
-                room: room.to_string(),
-                device_id: identity.id.clone(),
-                name: identity.name.clone(),
-                x25519_pub: identity.x25519_public,
-                nonce: nonce_c,
-            },
-        )
+        wr.send_frame(&encode(&RelayMsg::Join {
+            room: room.to_string(),
+            device_id: identity.id.clone(),
+            name: identity.name.clone(),
+            x25519_pub: identity.x25519_public,
+            nonce: nonce_c,
+            version: PROTOCOL_VERSION,
+        }))
         .await?;
 
-        let frame = read_frame(&mut rd).await?;
-        let RelayMsg::Challenge { nonce: nonce_s } = relay_decode(&frame)? else {
+        let frame = rd.recv_frame().await?;
+        let RelayMsg::Challenge { nonce: nonce_s } = tunnel_msg(&frame)? else {
             anyhow::bail!("relay: expected challenge");
         };
 
         let mac = room_proof(secret, room, &nonce_c, &nonce_s);
-        write_frame(&mut wr, &RelayMsg::Proof { mac }).await?;
+        wr.send_frame(&encode(&RelayMsg::Proof { mac })).await?;
 
-        let frame = read_frame(&mut rd).await?;
-        let mut roster = match relay_decode(&frame)? {
+        let frame = rd.recv_frame().await?;
+        let mut roster = match tunnel_msg(&frame)? {
             RelayMsg::Ok { roster } => roster,
             RelayMsg::Err { message } => anyhow::bail!("relay rejected: {message}"),
             other => anyhow::bail!("relay: unexpected {other:?}"),
@@ -135,9 +141,9 @@ impl ServerClient {
 
         let result: anyhow::Result<()> = 'outer: loop {
             tokio::select! {
-                frame = read_frame(&mut rd) => {
+                frame = rd.recv_frame() => {
                     let frame = frame?;
-                    match relay_decode(&frame)? {
+                    match tunnel_msg(&frame)? {
                         RelayMsg::Data { to: from, session, payload } => {
                             let key = (from.clone(), session);
                             if shared.has_session(&key) {
@@ -196,7 +202,8 @@ impl ServerClient {
                 out = out_rx.recv() => {
                     match out {
                         Some(RelayOut::Data { to, session, payload }) => {
-                            write_frame(&mut wr, &RelayMsg::Data { to, session, payload }).await?;
+                            wr.send_frame(&encode(&RelayMsg::Data { to, session, payload }))
+                                .await?;
                         }
                         Some(RelayOut::Close { to, session }) => {
                             shared.take_session(&(to, session));
@@ -218,6 +225,16 @@ fn relay_decode(frame: &[u8]) -> anyhow::Result<RelayMsg> {
     crate::relay::decode(frame).map_err(|e| anyhow::anyhow!("relay frame: {e}"))
 }
 
+/// One tunnel frame -> RelayMsg. The tunnel plaintext is `encode`'s output
+/// (`[u32 len][body]`); the length prefix is redundant under the tunnel's
+/// own framing but kept so the relay protocol encoding stays untouched.
+fn tunnel_msg(frame: &[u8]) -> anyhow::Result<RelayMsg> {
+    if frame.len() < 4 {
+        anyhow::bail!("relay frame too short");
+    }
+    relay_decode(&frame[4..])
+}
+
 /// Drop the local device from a roster, in place.
 fn filter_self(roster: &mut Vec<RosterPeer>, own_id: &str) {
     roster.retain(|p| p.device_id != own_id);
@@ -228,13 +245,13 @@ mod tests {
     use super::*;
     use crate::agent::{sync_initiator, sync_responder, DEFAULT_MAX_SESSION_PAYLOAD};
     use crate::protocol::Msg;
-    use crate::relay::{encode, verify_room_proof, RelayMsg as M};
+    use crate::relay::{encode, read_frame, verify_room_proof, write_frame, RelayMsg as M};
+    use crate::relay_tunnel::{self, PinStore};
     use crate::transport::SecureStream;
     use spidernotes_core::{TrustStore, Vault};
     use std::collections::HashMap;
     use std::net::SocketAddr;
     use std::sync::{Arc, Mutex};
-    use tokio::io::AsyncWriteExt;
     use tokio::net::TcpListener;
     use uuid::Uuid;
 
@@ -246,11 +263,12 @@ mod tests {
     }
 
     /// Minimal in-process relay with the same protocol/semantics as
-    /// crates/server (one global secret, dynamic rooms), small enough to
-    /// live in a test.
+    /// crates/server (one global secret, dynamic rooms, Noise-wrapped
+    /// connection), small enough to live in a test.
     #[derive(Clone)]
     struct MiniRelay {
         secret: Arc<String>,
+        seed: Arc<[u8; 32]>,
         members: Arc<Mutex<HashMap<String, Member>>>,
     }
 
@@ -258,6 +276,7 @@ mod tests {
         fn new(secret: &str) -> Self {
             Self {
                 secret: Arc::new(secret.to_string()),
+                seed: Arc::new(relay_tunnel::generate_seed()),
                 members: Arc::new(Mutex::new(HashMap::new())),
             }
         }
@@ -285,32 +304,45 @@ mod tests {
         }
 
         async fn run_one(&self, stream: TcpStream) {
-            let (rd, wr) = stream.into_split();
-            let mut rd = rd;
-            let mut wr = wr;
+            // H9: the connection is Noise-wrapped (responder side, same
+            // semantics as crates/server), and the Join claim is
+            // cross-checked against the key the handshake proved.
+            let Ok((mut rd, mut wr, client_rs)) =
+                relay_tunnel::responder_handshake(stream, &self.seed).await
+            else {
+                return;
+            };
 
-            // JOIN
-            let frame = match read_frame(&mut rd).await {
+            // JOIN (through the tunnel)
+            let frame = match rd.recv_frame().await {
                 Ok(f) => f,
                 Err(_) => return,
             };
-            let decoded = match relay_decode(&frame) {
+            let decoded = match tunnel_msg(&frame) {
                 Ok(m) => m,
                 Err(_) => return,
             };
-            let M::Join { room, device_id, name, x25519_pub, nonce: nc } = decoded else {
+            let M::Join { room, device_id, name, x25519_pub, nonce: nc, .. } = decoded else {
                 return;
             };
-            // ONE global secret for the whole server
-            let ns = random_nonce();
-            if write_frame(&mut wr, &M::Challenge { nonce: ns }).await.is_err() {
+            if client_rs != x25519_pub {
+                let _ = wr
+                    .send_frame(&encode(&M::Err {
+                        message: "transport key does not match the join claim".into(),
+                    }))
+                    .await;
                 return;
             }
-            let frame = match read_frame(&mut rd).await {
+            // ONE global secret for the whole server
+            let ns = random_nonce();
+            if wr.send_frame(&encode(&M::Challenge { nonce: ns })).await.is_err() {
+                return;
+            }
+            let frame = match rd.recv_frame().await {
                 Ok(f) => f,
                 Err(_) => return,
             };
-            let decoded = match relay_decode(&frame) {
+            let decoded = match tunnel_msg(&frame) {
                 Ok(m) => m,
                 Err(_) => return,
             };
@@ -318,7 +350,9 @@ mod tests {
                 return;
             };
             if !verify_room_proof(&self.secret, &room, &nc, &ns, &mac) {
-                let _ = write_frame(&mut wr, &M::Err { message: "bad secret".into() }).await;
+                let _ = wr
+                    .send_frame(&encode(&M::Err { message: "bad secret".into() }))
+                    .await;
                 return;
             }
 
@@ -330,18 +364,22 @@ mod tests {
                 device_id.clone(),
                 Member { name, x25519_pub, room: room.clone(), tx: out_tx.clone() },
             );
-            if write_frame(&mut wr, &M::Ok { roster: self.roster(&room, &device_id) }).await.is_err() {
+            if wr
+                .send_frame(&encode(&M::Ok { roster: self.roster(&room, &device_id) }))
+                .await
+                .is_err()
+            {
                 self.members.lock().unwrap().remove(&device_id);
                 return;
             }
             self.broadcast_roster(&room);
 
-            // route: socket in -> members of the TARGET's room
+            // route: tunnel in -> members of the TARGET's room
             loop {
                 tokio::select! {
-                    frame = read_frame(&mut rd) => {
+                    frame = rd.recv_frame() => {
                         let frame = match frame { Ok(f) => f, Err(_) => break };
-                        let decoded = match relay_decode(&frame) {
+                        let decoded = match tunnel_msg(&frame) {
                             Ok(m) => m,
                             Err(_) => break,
                         };
@@ -371,7 +409,7 @@ mod tests {
                     }
                     out = out_rx.recv() => match out {
                         Some(bytes) => {
-                            if wr.write_all(&bytes).await.is_err() {
+                            if wr.send_frame(&bytes).await.is_err() {
                                 break;
                             }
                         }
@@ -419,13 +457,13 @@ mod tests {
         let mut vault_a = vault_a;
         vault_a.write("hello.md", "synced over relay").unwrap();
         let vault_b = Vault::open(&dir_b, id_b.clone()).unwrap();
-        let mut vault_b = vault_b;
 
         let (addr, relay_task) = spawn_relay("topsecret").await;
+        let mut pins = PinStore::memory();
 
         // A joins first (this CREATES room "room1")
         let (client_a, roster_a) =
-            ServerClient::connect(addr, "room1", "topsecret", &id_a).await.unwrap();
+            ServerClient::connect(addr, "room1", "topsecret", &id_a, &mut pins).await.unwrap();
         assert!(roster_a.is_empty(), "A joins first, room empty");
         let handle_a = client_a.handle();
         let (ev_tx_a, mut ev_rx_a) = mpsc::unbounded_channel::<ServerEvent>();
@@ -435,7 +473,7 @@ mod tests {
 
         // B joins and immediately sees A
         let (client_b, roster_b) =
-            ServerClient::connect(addr, "room1", "topsecret", &id_b).await.unwrap();
+            ServerClient::connect(addr, "room1", "topsecret", &id_b, &mut pins).await.unwrap();
         assert_eq!(roster_b.len(), 1, "B sees A in the roster");
         assert_eq!(roster_b[0].device_id, id_a.id);
         let (ev_tx_b, mut ev_rx_b) = mpsc::unbounded_channel::<ServerEvent>();
@@ -460,9 +498,10 @@ mod tests {
         let stream = handle_a.open_session(&id_b.id).expect("open session");
         let sync_task = tokio::spawn({
             let id_a = id_a.clone();
+            let trust_a = trust_a.clone(); // Clone shares the same store (TOFU pins land in it)
             async move {
                 let mut v = vault_a;
-                sync_initiator(stream, &id_a, b_pub, &mut v, true, DEFAULT_MAX_SESSION_PAYLOAD).await
+                sync_initiator(stream, &id_a, &trust_a, b_pub, &mut v, true, DEFAULT_MAX_SESSION_PAYLOAD).await
             }
         });
 
@@ -514,13 +553,14 @@ mod tests {
     #[tokio::test]
     async fn roster_never_contains_self() {
         let (addr, relay_task) = spawn_relay("topsecret").await;
+        let mut pins = PinStore::memory();
         let id_a = DeviceIdentity::generate("self-a").unwrap();
         let id_b = DeviceIdentity::generate("self-b").unwrap();
 
         // MiniRelay's Ok already excludes the joiner, but its broadcast
         // (fired by B's join) contains EVERY member — self included.
         let (client_a, roster_a) =
-            ServerClient::connect(addr, "room1", "topsecret", &id_a).await.unwrap();
+            ServerClient::connect(addr, "room1", "topsecret", &id_a, &mut pins).await.unwrap();
         assert!(roster_a.is_empty(), "A joins first, room empty");
         let (ev_tx_a, mut ev_rx_a) = mpsc::unbounded_channel::<ServerEvent>();
         let a_task = tokio::spawn(async move {
@@ -528,7 +568,7 @@ mod tests {
         });
 
         let (client_b, roster_b) =
-            ServerClient::connect(addr, "room1", "topsecret", &id_b).await.unwrap();
+            ServerClient::connect(addr, "room1", "topsecret", &id_b, &mut pins).await.unwrap();
         assert_eq!(roster_b.len(), 1, "B sees A in the initial roster");
         assert_ne!(
             roster_b[0].device_id,
@@ -595,15 +635,18 @@ mod tests {
         let mut vault_a = vault_a;
 
         let (addr, relay_task) = spawn_relay("topsecret").await;
+        let mut pins = PinStore::memory();
 
-        let (client_a, _) = ServerClient::connect(addr, "room1", "topsecret", &id_a).await.unwrap();
+        let (client_a, _) =
+            ServerClient::connect(addr, "room1", "topsecret", &id_a, &mut pins).await.unwrap();
         let handle_a = client_a.handle();
         let (ev_tx_a, mut ev_rx_a) = mpsc::unbounded_channel::<ServerEvent>();
         let a_task = tokio::spawn(async move {
             client_a.run(ev_tx_a).await
         });
 
-        let (client_b, _) = ServerClient::connect(addr, "room1", "topsecret", &id_b).await.unwrap();
+        let (client_b, _) =
+            ServerClient::connect(addr, "room1", "topsecret", &id_b, &mut pins).await.unwrap();
         let (ev_tx_b, mut ev_rx_b) = mpsc::unbounded_channel::<ServerEvent>();
         let b_task = tokio::spawn(async move {
             client_b.run(ev_tx_b).await
@@ -623,9 +666,10 @@ mod tests {
         };
 
         let stream = handle_a.open_session(&id_b.id).expect("open session");
+        let trust_a = TrustStore::memory();
         let sync_task = tokio::spawn({
             let id_a = id_a.clone();
-            async move { sync_initiator(stream, &id_a, b_pub, &mut vault_a, true, DEFAULT_MAX_SESSION_PAYLOAD).await }
+            async move { sync_initiator(stream, &id_a, &trust_a, b_pub, &mut vault_a, true, DEFAULT_MAX_SESSION_PAYLOAD).await }
         });
 
         // B's read loop surfaces the incoming session; play the busy
@@ -677,21 +721,123 @@ mod tests {
     #[tokio::test]
     async fn bad_secret_rejected() {
         let (addr, relay_task) = spawn_relay("right").await;
+        let mut pins = PinStore::memory();
         let id = DeviceIdentity::generate("x").unwrap();
-        let res = ServerClient::connect(addr, "room1", "WRONG", &id).await;
+        let res = ServerClient::connect(addr, "room1", "WRONG", &id, &mut pins).await;
         assert!(res.is_err(), "wrong secret must be rejected");
+        relay_task.abort();
+    }
+
+    /// A relay that speaks the LEGACY plaintext protocol (Join → Challenge →
+    /// Proof → Ok) with NO transport encryption — what a 0.5.x server, or
+    /// any fake endpoint, looks like on the wire. H9 (0.6.0): the relay
+    /// connection itself must be encrypted and the relay authenticated, so
+    /// the client must REFUSE to complete a connection with it.
+    async fn spawn_plain_relay(secret: &str) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let secret = secret.to_string();
+        let task = tokio::spawn(async move {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let (mut rd, mut wr) = stream.into_split();
+            // Whatever the client sends first, a legacy relay either decodes
+            // as Join (pre-0.6 client) or gives up and closes (0.6 client,
+            // which sends a Noise handshake instead). Bounded: never hang.
+            let frame = match tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                read_frame(&mut rd),
+            )
+            .await
+            {
+                Ok(Ok(f)) => f,
+                _ => return,
+            };
+            let decoded = match relay_decode(&frame) {
+                Ok(m) => m,
+                Err(_) => return,
+            };
+            let M::Join { room, nonce: nc, .. } = decoded else {
+                return;
+            };
+            let ns = random_nonce();
+            if write_frame(&mut wr, &M::Challenge { nonce: ns }).await.is_err() {
+                return;
+            }
+            let frame = match tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                read_frame(&mut rd),
+            )
+            .await
+            {
+                Ok(Ok(f)) => f,
+                _ => return,
+            };
+            let decoded = match relay_decode(&frame) {
+                Ok(m) => m,
+                Err(_) => return,
+            };
+            let M::Proof { mac } = decoded else {
+                return;
+            };
+            if !verify_room_proof(&secret, &room, &nc, &ns, &mac) {
+                return;
+            }
+            // A legacy relay COMPLETES the join — the vulnerability: the
+            // client now streams its roster/metadata to an unauthenticated,
+            // unencrypted endpoint. Stay open briefly so the client's read
+            // loop observes a live (but plaintext) relay.
+            let _ = write_frame(&mut wr, &M::Ok { roster: vec![] }).await;
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        });
+        (addr, task)
+    }
+
+    #[tokio::test]
+    async fn connect_rejects_a_relay_that_is_not_noise_wrapped() {
+        let (addr, relay_task) = spawn_plain_relay("topsecret").await;
+        let mut pins = PinStore::memory();
+        let id = DeviceIdentity::generate("plain-target").unwrap();
+        let res = ServerClient::connect(addr, "room1", "topsecret", &id, &mut pins).await;
+        assert!(
+            res.is_err(),
+            "H9: the client completed a connection with a PLAINTEXT relay — \
+             join metadata and the room-proof material are exposed to any \
+             unauthenticated endpoint"
+        );
+        relay_task.abort();
+    }
+
+    #[tokio::test]
+    async fn connect_refuses_a_relay_key_that_contradicts_the_pin() {
+        // H9 TOFU: once a key is pinned for a host, a relay presenting a
+        // DIFFERENT key at the same address is a spoofed endpoint — refuse.
+        let (addr, relay_task) = spawn_relay("topsecret").await;
+        let mut pins = PinStore::memory();
+        let wrong = relay_tunnel::generate_seed();
+        pins.pin_or_verify(&addr.to_string(), relay_tunnel::public_from_seed(&wrong))
+            .unwrap();
+        let id = DeviceIdentity::generate("pin-x").unwrap();
+        let res = ServerClient::connect(addr, "room1", "topsecret", &id, &mut pins).await;
+        let msg = res.err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(
+            msg.contains("relay key mismatch"),
+            "a contradicting relay key must be refused, got: {msg:?}"
+        );
         relay_task.abort();
     }
 
     #[tokio::test]
     async fn different_rooms_cannot_see_each_other() {
         let (addr, relay_task) = spawn_relay("right").await;
+        let mut pins = PinStore::memory();
         let id_a = DeviceIdentity::generate("room-a").unwrap();
         let id_b = DeviceIdentity::generate("room-b").unwrap();
 
         // A creates room "one"
         let (client_a, roster_a) =
-            ServerClient::connect(addr, "one", "right", &id_a).await.unwrap();
+            ServerClient::connect(addr, "one", "right", &id_a, &mut pins).await.unwrap();
         assert!(roster_a.is_empty());
         let (ev_tx_a, _ev_rx_a) = mpsc::unbounded_channel::<ServerEvent>();
         let a_task = tokio::spawn(async move {
@@ -700,7 +846,7 @@ mod tests {
 
         // B creates a DIFFERENT room "two" — must not see A
         let (client_b, roster_b) =
-            ServerClient::connect(addr, "two", "right", &id_b).await.unwrap();
+            ServerClient::connect(addr, "two", "right", &id_b, &mut pins).await.unwrap();
         assert!(roster_b.is_empty(), "different rooms must not share rosters");
         let (ev_tx_b, _ev_rx_b) = mpsc::unbounded_channel::<ServerEvent>();
         let b_task = tokio::spawn(async move {

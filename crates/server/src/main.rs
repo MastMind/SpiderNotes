@@ -2,7 +2,8 @@
 //!
 //! Usage:
 //!   spidernotes-server --secret "a-long-random-secret" \
-//!       [--host 0.0.0.0] [--port 8788] [--ctrl 127.0.0.1:8789]
+//!       [--host 0.0.0.0] [--port 8788] [--ctrl 127.0.0.1:8789] \
+//!       [--key-file spidernotes-relay.key]
 //!
 //! One global secret guards the whole server; rooms are created by clients
 //! on first join (same room name = same group) and deleted when empty.
@@ -14,6 +15,7 @@
 
 use std::net::{SocketAddr, ToSocketAddrs};
 
+use spidernotes_p2p::relay::check_secret_strength;
 use spidernotes_server::Server;
 use tokio::net::TcpListener;
 
@@ -27,6 +29,7 @@ fn main() -> anyhow::Result<()> {
     let mut port: u16 = 8788;
     let mut secret: Option<String> = None;
     let mut ctrl: SocketAddr = "127.0.0.1:8789".parse()?;
+    let mut key_file: Option<std::path::PathBuf> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -58,6 +61,11 @@ fn main() -> anyhow::Result<()> {
                     .and_then(|mut it| it.next())
                     .unwrap_or_else(|| die("--ctrl must be HOST:PORT, e.g. 127.0.0.1:8789"));
             }
+            "--key-file" => {
+                i += 1;
+                key_file =
+                    Some(args.get(i).cloned().unwrap_or_else(|| die("--key-file requires a value")).into());
+            }
             other => {
                 eprintln!("unknown argument {other}");
                 usage();
@@ -71,6 +79,18 @@ fn main() -> anyhow::Result<()> {
         usage();
         std::process::exit(2);
     });
+    // G3: the room secret is the only gate on a room, and the relay
+    // operator sees the proof inside the tunnel — refuse to start with a
+    // weak one instead of guarding a brute-forceable room.
+    if let Err(msg) = check_secret_strength(&secret) {
+        die(&format!("--secret is too weak: {msg}"));
+    }
+
+    // H9: the relay's long-term identity. Stable across restarts (the key
+    // file) — a changing fingerprint looks like a spoofed relay to every
+    // client that pinned the old one.
+    let key_file = key_file.unwrap_or_else(|| std::path::PathBuf::from("spidernotes-relay.key"));
+    let server = Server::with_key_file(secret, key_file.clone())?;
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -78,7 +98,6 @@ fn main() -> anyhow::Result<()> {
     rt.block_on(async {
         let listener = TcpListener::bind((host.as_str(), port)).await?;
         let ctrl_listener = TcpListener::bind(ctrl).await?;
-        let server = Server::new(secret);
         println!(
             "SpiderNotes relay server listening on {} (control: {ctrl})",
             listener.local_addr()?
@@ -86,6 +105,12 @@ fn main() -> anyhow::Result<()> {
         tracing::info!(
             "relay server started on {}, control socket on {ctrl}",
             listener.local_addr()?
+        );
+        tracing::info!(
+            "relay identity fingerprint: {} (key file {}) — clients pin it on \
+             first connect; verify it out-of-band before the first connection",
+            server.fingerprint(),
+            key_file.display()
         );
         tokio::select! {
             r = server.clone().run(listener) => r,
@@ -96,10 +121,11 @@ fn main() -> anyhow::Result<()> {
 
 fn usage() {
     eprintln!(
-        "usage: spidernotes-server --secret SECRET [--host H] [--port P] [--ctrl HOST:PORT]"
+        "usage: spidernotes-server --secret SECRET [--host H] [--port P] [--ctrl HOST:PORT] [--key-file PATH]"
     );
     eprintln!("the secret may also come from the SPIDERNOTES_SECRET env var (the flag wins)");
     eprintln!("rooms are created by clients (same --room value = same group); empty rooms are deleted automatically");
+    eprintln!("--key-file: the relay's long-term identity (default spidernotes-relay.key); its fingerprint is logged at start and pinned by clients on first connect");
 }
 
 fn die(msg: &str) -> ! {
