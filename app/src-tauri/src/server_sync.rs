@@ -81,9 +81,9 @@ async fn server_loop(
     // roster just creates collision opportunities.
     let mut last_trusted: BTreeSet<String> = BTreeSet::new();
     // H9: relay-key pins — TOFU on the first connection, strict afterwards.
-    // The store lives beside the device identity (<app_data>/spidernotes/),
-    // so pins survive restarts: a relay that changes its key later looks
-    // like the spoofed endpoint it would be.
+    // The store lives in <app_data>/spidernotes/ (the directory is created
+    // on the first save), so pins survive restarts: a relay that changes its
+    // key later looks like the spoofed endpoint it would be.
     let mut pins = match app.path().app_data_dir() {
         Ok(dir) => PinStore::load(dir.join("spidernotes").join("relay_pins")),
         Err(_) => PinStore::memory(),

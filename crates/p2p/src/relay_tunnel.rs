@@ -185,6 +185,9 @@ impl PinStore {
             self.dirty = false;
             return Ok(());
         };
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
         let mut hosts: Vec<&String> = self.pins.keys().collect();
         hosts.sort();
         let mut out = String::new();
@@ -438,6 +441,24 @@ mod tests {
         let re = PinStore::load(&path);
         assert!(re.get("h:1").is_none());
         assert!(re.get("h:2").is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pin_store_save_creates_a_missing_parent_directory() {
+        // Desktop regression: the pin file lives at <app_data>/spidernotes/
+        // relay_pins and nothing in the app creates that subdirectory — the
+        // first TOFU save failed with ENOENT and the relay loop retried
+        // forever ("relay: No such file or directory (os error 2)").
+        let dir = std::env::temp_dir().join(format!("sn-pins-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("spidernotes").join("relay_pins");
+
+        let k = generate_seed();
+        let mut pins = PinStore::load(&path);
+        pins.pin_or_verify("h:1", k).unwrap();
+        pins.save().unwrap();
+        assert_eq!(PinStore::load(&path).get("h:1"), Some(&k));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

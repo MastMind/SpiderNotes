@@ -3,6 +3,19 @@
 All notable changes to SpiderNotes are documented here. The format is grouped
 by release; within a release, items are grouped by theme.
 
+## [0.6.1] — Desktop relay sync fixed: the pin store creates its own directory
+
+### Fixed
+
+- **Relay sync on desktop no longer fails on the first connection** with
+  "relay: No such file or directory". The pin store TOFU-pins the relay
+  server's key into `<app_data>/spidernotes/`, but on desktop nothing
+  created that directory (mobile creates it at startup with the device
+  identity), so the first pin could not be persisted and sync retried
+  forever. The store now creates its parent directory before writing —
+  relay sync works out of the box on every platform. Regression test:
+  `pin_store_save_creates_a_missing_parent_directory`.
+
 ## [0.6.0] — Security audit closure: signed identities, a pinned Noise_XX relay tunnel, bounded sync, strict CSP
 
 > **Security advisory — please update every device and the relay server.**
@@ -21,7 +34,7 @@ by release; within a release, items are grouped by theme.
 > lifted: both holes it named (device impersonation, unencrypted relay) are
 > closed.
 
-### Signed identities (C1)
+### Signed identities
 
 - `Hello`/`HelloAck` carry `assets`, `crdt`, `x25519_pub` and an ed25519
   `sig` over the whole claim. The receiver verifies the signature under the
@@ -31,7 +44,7 @@ by release; within a release, items are grouped by theme.
 - A pre-0.6 peer (empty signature) is refused by name — "update it to sync" —
   not streamed a vault.
 
-### Relay hardening (H8, H9, G1–G3)
+### Relay hardening
 
 - **Noise_XX wraps the whole client↔relay connection** (prologue
   `SpiderNotes/relay/v1`): room metadata, the HMAC proof material and the
@@ -42,18 +55,18 @@ by release; within a release, items are grouped by theme.
   out-of-band comparison. Clients TOFU-pin the relay key
   (`<app_data>/spidernotes/relay_pins`): a relay that changes its key later
   looks like the spoofed endpoint it would be.
-- `Join` must claim the x25519 key the handshake proved (H8): a device id
+- `Join` must claim the x25519 key the handshake proved: a device id
   already online with a different key is refused, and the Join claim is
   cross-checked against the proved key before the room is entered.
-- `Join` carries the protocol version (G2): a different major is refused by
+- `Join` carries the protocol version: a different major is refused by
   name — "protocol version mismatch: server speaks …, client sent … — update
   both sides" — instead of failing obscurely. A 0.5.x client never reaches
   `Join`: it cannot speak the tunnel the server requires first (fail-closed).
-- The room secret must clear a strength floor (G3: ≥16 chars, not one
+- The room secret must clear a strength floor (≥16 chars, not one
   repeated character, no trivial words): the server refuses to start and the
   app refuses to save a weak one.
 
-### Sync integrity (H1, H2)
+### Sync integrity
 
 - A "keep ours" resolution (`forced`) is honored only against a conflict that
   is actually pending on the receiver; a stale forced flag can no longer
@@ -61,7 +74,7 @@ by release; within a release, items are grouped by theme.
 - A three-way merge whose common ancestor cannot be verified (`base_hash`
   disagreement or absence) never silently merges — it becomes a conflict.
 
-### Bounded sync (M3, M4)
+### Bounded sync
 
 - Received sync metadata is capped at 200 000 entries (`Summaries`,
   `CrdtState`); a peer over the cap is refused by name instead of burning
@@ -74,7 +87,7 @@ by release; within a release, items are grouped by theme.
   budget is checked **before** applying, so a flood never reaches the disk.
   The first note always lands (the sender's progress guarantee).
 
-### App hardening (H10)
+### App hardening
 
 - The webview runs under a strict Content-Security-Policy (was: none):
   `script-src 'self'` (no inline scripts, no eval), restricted
@@ -98,8 +111,8 @@ by release; within a release, items are grouped by theme.
   for 0.6.0 by earlier sections but are carried forward again: this release
   spent its scope on the security audit. Both remain conflict-safe as-is
   (unverified bases always ask; the notes-changed path already merges
-  correctly). Re-tracked for 0.6.1.
-- The filesystem watcher (S5) and tombstone GC remain planned.
+  correctly). Re-tracked.
+- The filesystem watcher and tombstone GC remain planned.
 
 ## [0.5.10] — Windows peer-path hardening + release hygiene
 
@@ -117,12 +130,12 @@ by release; within a release, items are grouped by theme.
 
 ### What changed
 
-- **The peer-path validator is now OS-agnostic (R1–R6).** It rejects, on
-  every OS, any backslash (R1), any `:` in a component (R2), Windows reserved
-  device names with or without extension, case-insensitively (R3), a component
-  ending in `.` or ` ` (R4), the reserved dirs case-insensitively (R5), and
-  control characters U+0000–U+001F (R6). The asset write/delete guards get the
-  same rules (R1/R2/R4). Every network-path → file-op site (note writes,
+- **The peer-path validator is now OS-agnostic.** It rejects, on
+  every OS, any backslash, any `:` in a component, Windows reserved
+  device names with or without extension, case-insensitively, a component
+  ending in `.` or ` `, the reserved dirs case-insensitively, and
+  control characters U+0000–U+001F. The asset write/delete guards get the
+  same rules. Every network-path → file-op site (note writes,
   move/rename, delete, asset paths) is validated before any filesystem call.
 - **Release hygiene.** `scripts/check-version.sh` fails the release build if
   the app version drifts between the workspace manifest, `package.json`,
@@ -132,12 +145,12 @@ by release; within a release, items are grouped by theme.
 ## [0.5.9] — Security hardening: a hostile peer can no longer escape the vault, poison the clock, lie about hashes, or fill the disk
 
 This release closes the fs-critical findings from the independent security
-audit. Threat model: a LAN/relay peer (A1) is untrusted, a paired peer (A2) is
+audit. Threat model: a LAN/relay peer is untrusted, a paired peer is
 trusted but can be compromised. There are NO protocol changes — existing 0.5.x
 devices keep syncing; the hardening is in how peer-controlled input is
 validated and stored.
 
-### Peer-controlled paths can no longer escape the vault (C2, C3)
+### Peer-controlled paths can no longer escape the vault
 
 A peer's `NoteUpdate.path` becomes a real file path (note writes, remote
 deletes, moves) and `hlc.device` becomes the shared-record key
@@ -148,7 +161,7 @@ violation rejects the whole update (no file op, no index entry, no clock
 absorption): paths must be vault-relative `.md` (no `..`/`.`, no absolute, no
 hidden reserved dirs, ≤4096 bytes) and device ids must be 16/64 lowercase hex.
 
-### A hostile HLC can no longer poison the clock (H4)
+### A hostile HLC can no longer poison the clock
 
 `hlc.ms` was absorbed into the persisted device clock verbatim; a peer sending
 `u64::MAX` made every later local note a permanent LWW winner and propagated
@@ -156,7 +169,7 @@ the poison to every peer syncing the affected note. Remote timestamps are now
 clamped to `now + 24h` on absorption (`Hlc::receive`), the one chokepoint
 every peer HLC passes through.
 
-### The declared content hash is verified, not trusted (M10, M9)
+### The declared content hash is verified, not trusted
 
 - The index now stores the hash of the BYTES the peer sent (`body_hash`),
   never the peer's declared hash. A mismatched declared hash used to be stored
@@ -168,7 +181,7 @@ every peer HLC passes through.
   Absolute / drive-letter / escaping references are rejected, with a
   containment check as the backstop.
 
-### Bounded growth: a peer cannot fill the disk (M11, M12, H5, H7)
+### Bounded growth: a peer cannot fill the disk
 
 - The conflict store is capped at 10 000 entries and 256 MiB of sidecar bytes;
   past the budget a conflicting version is not stored (it stays on the peer).
@@ -182,7 +195,7 @@ every peer HLC passes through.
   `same_version` now requires the peer to send content whose body hash matches
   what we hold, not just the declared hash.
 
-### Filesystem hardening (M15, L1, L3, L2)
+### Filesystem hardening
 
 - Durable writes use an unpredictable temp name (`path` + 16 random bytes) and
   `O_EXCL` (`create_new`). The old predictable `.tmp-<pid>` name let a local
@@ -199,17 +212,17 @@ every peer HLC passes through.
   moov cap — an unbounded recursion, a guaranteed stack overflow. A too-deep
   tree is rejected and the file left unchanged.
 
-### Relay server hardening (C4, H11, M13, M16)
+### Relay server hardening
 
 The relay treats every client as untrusted: per-IP auth rate limiting
 (10 failures / 60 s), a connection cap (128), an auth timeout (30 s) and an
 idle timeout (30 min), and bounded fan-out channels (cap 64, non-blocking send)
 so one hostile or stalled client cannot exhaust memory. `Join` validates the
 64-hex device id and caps room/name lengths (≤128). The relay secret resolves
-from `--secret` or the `SPIDERNOTES_SECRET` env. Full relay encryption (H9) and
-relay-side device-pubkey pinning (H8) are deferred to 0.6.0 (protocol changes).
+from `--secret` or the `SPIDERNOTES_SECRET` env. Full relay encryption and
+relay-side device-pubkey pinning are deferred to 0.6.0 (protocol changes).
 
-### Misc hardening (H3, H6)
+### Misc hardening
 
 - Encrypted-note KDF cost parameters in the frontmatter are ignored (clamped to
   sane bounds): a malicious note can no longer force an expensive KDF to DoS
@@ -462,7 +475,7 @@ The first sync of N notes issues ~18 fsyncs per note (per-operation
 durability of the `.crdt`/markdown/seed/shared writes). The 0.5.4
 benchmark (4.7 s for 3,000 notes) is an SSD number; on phone storage
 (eMMC/UFS) a single fsync is an order of magnitude more expensive. Reducing
-the count (e.g. batching directory fsyncs) trades crash durability (I4) and
+the count (e.g. batching directory fsyncs) trades crash durability and
 is deferred until measured on a real Android device.
 
 ## [0.5.4] — Sync audit fixes: hostile-input safety, crash-safe merge persistence, verified merge bases, quiet convergence, ~9× faster first sync
@@ -938,34 +951,34 @@ sure which version to keep, it keeps both* instead of auto-picking one.
 
 ### Robust sync for large / flaky setups
 
-- **Chunked sync (P1-7):** a single session no longer streams the whole
+- **Chunked sync:** a single session no longer streams the whole
   delta. Each side sends notes only up to a per-session payload budget
   (16 MiB) and stops; the delta is recomputed from the exchanged summaries
   each session, so a large vault syncs in chunks across auto-sync rounds and
   always converges instead of hitting the 30 s protocol timeout and being
   discarded forever.
-- **Re-scan after a failed sync (P1-6):** a sync works on a clone that shares
+- **Re-scan after a failed sync:** a sync works on a clone that shares
   the same on-disk root, so a failed sync can leave the disk half-updated
   while the in-memory vault rolls back. Every sync path now re-scans the kept
   vault on failure so the in-memory index matches the disk again. Combined
   with chunking, progress is durable even when a session times out on a slow
   link — no starvation.
-- **Detect external edits (P1-8):** a note edited outside the app (another
+- **Detect external edits:** a note edited outside the app (another
   editor / cloud sync) is now picked up by the scan — its hash is refreshed
   and its clock bumped so the edit enters the sync delta instead of being
   silently lost to a peer's newer version.
-- **Atomic writes (P1-8):** note files, merge bases, conflict sidecars and the
+- **Atomic writes:** note files, merge bases, conflict sidecars and the
   conflict list are written via temp-file + rename, so a crash or power loss
   mid-write leaves the previous file intact instead of a truncated one.
 
 ### Conflict store integrity
 
-- **Atomic conflict recording (P1-10):** a conflict's content is stored first;
+- **Atomic conflict recording:** a conflict's content is stored first;
   only then is the list entry added and persisted. Any failure rolls back
   (entry + sidecar), so a peer version is never marked "kept" but actually
   lost/unreadable. A version that can't be stored is simply not recorded — it
   stays on the peer and is re-requested on the next sync.
-- **Reappeared files never resurrect a delete (P1-11):** a deleted note's file
+- **Reappeared files never resurrect a delete:** a deleted note's file
   reappearing on disk (stale cloud copy, backup restore, re-copy) no longer
   un-tombstones it with a fresh (newest) HLC and overrides the delete on every
   peer. The tombstone stays (the delete wins) and the file is indexed as a NEW
@@ -981,7 +994,7 @@ These were identified in the audit but intentionally left for a later release
 - **CRLF/LF in merges:** a Windows (CRLF) and a Linux (LF) device editing the
   same note can see spurious line differences. Line-ending normalization in the
   three-way merge is planned.
-- **Merge base is per-note, not per-peer (P1-3):** in a mesh of 3+ devices the
+- **Merge base is per-note, not per-peer:** in a mesh of 3+ devices the
   base may not be the true common ancestor, degrading merge quality to
   additional conflicts (never a loss). Kept as-is by decision.
 - **Single `Summaries` frame:** the whole summary list travels in one frame
