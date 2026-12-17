@@ -3,6 +3,20 @@
 All notable changes to SpiderNotes are documented here. The format is grouped
 by release; within a release, items are grouped by theme.
 
+## [0.7.2] — The notes tree remembers which folders you folded
+
+### Fixed
+
+- **Collapsed folders now actually survive an app restart.** The toggle
+  guard was inverted: the tree folded natively (so it looked like it
+  worked), but the folded state never reached state or localStorage — and
+  a restart re-expanded everything. Folding and unfolding are now
+  recorded, and the tree restores your layout on startup. (A folder that
+  contains the last-opened note still auto-expands, so the selection stays
+  visible.) Browser-level check: phase 8 of
+  `app/scripts/check-tree-browser.mjs` (fold → reload → still folded →
+  unfold → removed from the set).
+
 ## [0.7.1] — Phone layout: a long pdf name no longer stretches the note, the settings panel's close button clears the rename pencil
 
 ### Fixed

@@ -609,10 +609,14 @@ export function NotesTree({
             const isOpen = e.currentTarget.open;
             // pure updater; the localStorage write happens in the effect above
             setCollapsed((prev) => {
-              if (prev.has(path) === isOpen) return prev;
+              // the folder is collapsed exactly when the DOM says it is
+              // closed — when the state already agrees, keep the same Set
+              // (no re-render, no storage write)
+              const wantCollapsed = !isOpen;
+              if (prev.has(path) === wantCollapsed) return prev;
               const next = new Set(prev);
-              if (isOpen) next.delete(path);
-              else next.add(path);
+              if (wantCollapsed) next.add(path);
+              else next.delete(path);
               return next;
             });
           }}

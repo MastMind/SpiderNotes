@@ -689,6 +689,78 @@ const sidebarAfterOpen = await evalJs(`(() => {
 })()`);
 check("swipe right from left edge opens it (slides back in)", openedSwipe === true && sidebarAfterOpen, `sidebar=${JSON.stringify(sidebarAfterOpen)}`);
 
+// ---- 8. collapsed folders survive a restart ----
+// The toggle guard used to be inverted (prev.has(path) === isOpen returned
+// prev): the DOM folded natively — the collapse LOOKED like it worked — but
+// the state and localStorage never followed, so every restart re-opened the
+// whole tree. Collapse two folders, reload, assert they stay collapsed, then
+// re-open one and assert the persisted set follows.
+const persistSetup = await evalJs(`(() => {
+  const sum = (name) => Array.from(document.querySelectorAll("summary.tree-dir"))
+    .find(s => s.querySelector(".dir-name")?.textContent === name);
+  const ef = sum("empty-folder");
+  const wk = sum("work");
+  if (!ef || !wk) return "no-dirs";
+  ef.click(); // native details toggle -> onToggle
+  wk.click();
+  return {
+    efOpen: ef.closest("details").open,
+    wkOpen: wk.closest("details").open,
+  };
+})()`);
+await sleep(300);
+const persistLs = await evalJs(`JSON.parse(localStorage.getItem("sn.collapsedFolders") || "[]")`);
+check(
+  "collapsing folders closes them and records them in localStorage",
+  typeof persistSetup === "object" &&
+    persistSetup.efOpen === false &&
+    persistSetup.wkOpen === false &&
+    persistLs.includes("empty-folder") &&
+    persistLs.includes("work"),
+  JSON.stringify({ persistSetup, persistLs }),
+);
+
+await send("Page.reload", { ignoreCache: true });
+await sleep(2500);
+let treeBack = false;
+for (let i = 0; i < 16; i++) {
+  const st = await evalJs(`document.querySelectorAll("summary.tree-dir").length`);
+  if (st >= 3) {
+    treeBack = true;
+    break;
+  }
+  await sleep(250);
+}
+const afterReload = await evalJs(`(() => {
+  const sum = (name) => Array.from(document.querySelectorAll("summary.tree-dir"))
+    .find(s => s.querySelector(".dir-name")?.textContent === name);
+  const ef = sum("empty-folder");
+  const wk = sum("work");
+  if (!ef || !wk) return { found: false };
+  return { found: true, efOpen: ef.closest("details").open, wkOpen: wk.closest("details").open };
+})()`);
+check("the tree is back after the reload (vault auto-reopens)", treeBack, String(treeBack));
+check(
+  "collapsed folders stay collapsed after a restart",
+  afterReload.found === true && afterReload.efOpen === false && afterReload.wkOpen === false,
+  JSON.stringify(afterReload),
+);
+
+const reopen = await evalJs(`(() => {
+  const wk = Array.from(document.querySelectorAll("summary.tree-dir"))
+    .find(s => s.querySelector(".dir-name")?.textContent === "work");
+  if (!wk) return "no-dir";
+  wk.click();
+  return { wkOpen: wk.closest("details").open };
+})()`);
+await sleep(300);
+const reopenLs = await evalJs(`JSON.parse(localStorage.getItem("sn.collapsedFolders") || "[]")`);
+check(
+  "re-opening a folder removes it from the persisted set",
+  typeof reopen === "object" && reopen.wkOpen === true && !reopenLs.includes("work"),
+  JSON.stringify({ reopen, reopenLs }),
+);
+
 console.log("\n=== EXCEPTIONS ===");
 if (exceptions.length) {
   fail++;
