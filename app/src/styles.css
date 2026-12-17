@@ -1069,8 +1069,15 @@ details[open] > summary.tree-dir .dir-chev {
      button-like card (opens the loopback URL in the system browser, whose
      PDF viewer offers save/share) on Windows/Android */
   .editor .md-pdf-wrap {
-    display: inline-block;
-    max-width: 100%;
+    display: block;
+    width: 100%;
+    /* Size containment cuts the card's intrinsic width out of the line's
+       min-content: the file name is nowrap, so without this a long name
+       feeds .cm-content's flex shrink floor (min-width:auto = min-content),
+       every line of the note stretches past the screen and the editor grows
+       a horizontal scrollbar. With it the wrap is exactly the line width,
+       the card is capped at it and the name ellipsizes inside. */
+    contain: inline-size;
   }
   .editor .md-pdf {
     width: 100%;
@@ -1744,7 +1751,10 @@ details[open] > summary.tree-dir .dir-chev {
     min-width: 0;
     z-index: 50;
     box-shadow: -8px 0 24px rgba(0, 0, 0, 0.45);
-    padding-top: calc(8px + env(safe-area-inset-top, 0px));
+    /* the close X (44px tall, at top:10) owns the top-right corner — the
+       content starts below it, otherwise the first row (the "Rename
+       device" pencil) sits under the X */
+    padding-top: calc(58px + env(safe-area-inset-top, 0px));
     padding-bottom: env(safe-area-inset-bottom, 0px);
   }
   /* the overlay covers the top bar (and the gear), so the panel gets its

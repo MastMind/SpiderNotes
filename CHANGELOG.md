@@ -3,6 +3,21 @@
 All notable changes to SpiderNotes are documented here. The format is grouped
 by release; within a release, items are grouped by theme.
 
+## [0.7.1] — Phone layout: a long pdf name no longer stretches the note, the settings panel's close button clears the rename pencil
+
+### Fixed
+
+- **A pdf with a long file name no longer stretches the whole note.** The
+  file name renders unwrapped, and its full width fed the editor's minimum
+  width: every line of the note ran past the screen and the editor grew a
+  horizontal scroll — unusable on a phone. The pdf card is now capped at
+  the text width and the name ellipsizes. Browser-level check:
+  `app/scripts/check-phone-layout.mjs`.
+- **The settings panel's close (X) button no longer overlaps the rename
+  pencil on phones.** Since the 44px touch targets (0.7.0) the button
+  reached into the panel's first row; the panel content now starts below
+  it.
+
 ## [0.7.0] — Bigger touch targets on phones, the app remembers where you left off, PDF cards that open, media you can save from a note
 
 ### Added
