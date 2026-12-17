@@ -19,6 +19,19 @@ type Menu =
 const LONG_PRESS_MS = 450;
 const MOVE_SLOP_PX = 8;
 
+// Which folders the user collapsed — the set survives reloads. Folders
+// default to open (an empty set), matching the old always-open tree.
+const COLLAPSED_KEY = "sn.collapsedFolders";
+
+function loadCollapsed(): Set<string> {
+  try {
+    const raw = localStorage.getItem(COLLAPSED_KEY);
+    return raw ? new Set(JSON.parse(raw) as string[]) : new Set();
+  } catch {
+    return new Set();
+  }
+}
+
 function stripMd(name: string): string {
   return name.replace(/\.md$/i, "");
 }
@@ -175,6 +188,39 @@ export function NotesTree({
   const [menu, setMenu] = useState<Menu | null>(null);
   const [dropDir, setDropDir] = useState<string | null>(null);
   const [ghost, setGhost] = useState<{ label: string; x: number; y: number } | null>(null);
+  const [collapsed, setCollapsed] = useState<Set<string>>(loadCollapsed);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(COLLAPSED_KEY, JSON.stringify([...collapsed]));
+    } catch {
+      // storage unavailable (private mode etc.) — the state just won't persist
+    }
+  }, [collapsed]);
+
+  // A note opened while its folder is collapsed (the last-open note is
+  // restored at launch, wikilinks jump anywhere) would be invisible in the
+  // tree: expand the note's ancestor folders so the selection stays visible.
+  useEffect(() => {
+    if (!selected) return;
+    const n = notes.find((x) => x.uuid === selected);
+    if (!n) return;
+    const parts = n.path.split("/");
+    setCollapsed((prev) => {
+      let next: Set<string> | null = null;
+      for (let i = 1; i < parts.length; i++) {
+        const p = parts.slice(0, i).join("/");
+        if (prev.has(p)) {
+          next = next ?? new Set(prev);
+          next.delete(p);
+        }
+      }
+      return next ?? prev;
+    });
+    // `notes` is read but deliberately NOT a dep: re-running on every list
+    // refresh would re-expand folders the user collapsed while a note inside
+    // them stayed selected. The list is fresh whenever `selected` changes.
+  }, [selected]);
 
   const wrapRef = useRef<HTMLDivElement>(null);
   const dragNoteRef = useRef<NoteSummary | null>(null);
@@ -557,7 +603,20 @@ export function NotesTree({
     const path = node.folderPath!;
     return (
       <li key={path} className="tree-li-dir" data-drop-dir={path}>
-        <details open>
+        <details
+          open={!collapsed.has(path)}
+          onToggle={(e) => {
+            const isOpen = e.currentTarget.open;
+            // pure updater; the localStorage write happens in the effect above
+            setCollapsed((prev) => {
+              if (prev.has(path) === isOpen) return prev;
+              const next = new Set(prev);
+              if (isOpen) next.delete(path);
+              else next.add(path);
+              return next;
+            });
+          }}
+        >
           <summary
             className={dropDir === path ? "tree-dir drop-target" : "tree-dir"}
             draggable

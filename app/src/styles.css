@@ -1065,8 +1065,9 @@ details[open] > summary.tree-dir .dir-chev {
     height: 2.4em;
     vertical-align: middle;
   }
-  /* pdf: inline <embed> on WebKit (first page renders, scrollable),
-     a card (opens the system viewer) on Windows/Android */
+  /* pdf: inline <embed> on WebKit (first page renders, scrollable), a
+     button-like card (opens the loopback URL in the system browser, whose
+     PDF viewer offers save/share) on Windows/Android */
   .editor .md-pdf-wrap {
     display: inline-block;
     max-width: 100%;
@@ -1083,14 +1084,41 @@ details[open] > summary.tree-dir .dir-chev {
   .editor .md-pdf-card {
     display: inline-flex;
     align-items: center;
-    gap: 6px;
+    gap: 8px;
+    max-width: 100%;
     border: 1px solid var(--border);
-    border-radius: 6px;
-    padding: 5px 10px;
+    border-radius: 8px;
+    padding: 8px 14px;
+    min-height: 40px;
     cursor: pointer;
-    font-size: 0.9em;
+    font-size: 0.95em;
     background: rgba(141, 134, 160, 0.08);
     vertical-align: middle;
+    user-select: none;
+    -webkit-touch-callout: none;
+    touch-action: manipulation;
+  }
+  .editor .md-pdf-card:hover {
+    background: var(--hover);
+    border-color: var(--accent);
+  }
+  .editor .md-pdf-ico {
+    display: inline-flex;
+    flex: none;
+    color: var(--accent);
+  }
+  .editor .md-pdf-ico svg {
+    width: 18px;
+    height: 18px;
+  }
+  .editor .md-pdf-name {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .editor .md-pdf-card-err {
+    border-color: var(--danger);
+    color: var(--danger);
   }
   /* http(s) link: the whole [text](url) becomes a clickable preview chip */
   .editor .md-link-card {
@@ -1611,7 +1639,7 @@ details[open] > summary.tree-dir .dir-chev {
     padding: calc(6px + env(safe-area-inset-top, 0px)) 8px 6px;
   }
   .brand {
-    font-size: 13px;
+    font-size: 15px;
   }
   .build-sha {
     display: none; /* экономим место: коммит виден на десктопе */
@@ -1620,19 +1648,57 @@ details[open] > summary.tree-dir .dir-chev {
     gap: 4px;
   }
   .top-actions button {
-    padding: 4px 6px;
-    font-size: 12px;
+    padding: 8px 12px;
+    font-size: 15px;
+    min-height: 44px;
+    min-width: 44px;
   }
   /* phones: taller note/folder rows — comfortable grab targets for taps
      and for dragging notes into folders */
   .tree-item {
-    min-height: 42px;
+    min-height: 56px;
+    padding: 9px 12px;
     display: flex;
     flex-direction: column;
     justify-content: center;
   }
   .tree-dir {
-    min-height: 42px;
+    min-height: 52px;
+    padding: 9px 12px;
+  }
+  /* 0.7.0: touch targets — the phone UI was mouse-sized (~30px buttons,
+     12px topbar controls, 42px rows); everything tappable grows ~1.4-1.5x
+     with a 44px floor (the HIG/Material minimum tap size), and the UI text
+     steps up a notch. */
+  :root {
+    --ui-fs: 17px;
+  }
+  button {
+    min-height: 44px;
+    padding: 8px 14px;
+  }
+  .inp {
+    min-height: 44px;
+    padding: 10px 12px;
+    font-size: 16px;
+  }
+  .icon-btn {
+    min-width: 44px;
+    min-height: 44px;
+    padding: 8px 10px;
+  }
+  .tree-dir .dir-count,
+  .small {
+    font-size: 13px;
+  }
+  .editor .md-pdf-card {
+    min-height: 48px;
+    padding: 10px 16px;
+    font-size: 1em;
+  }
+  .editor .md-pdf-ico svg {
+    width: 22px;
+    height: 22px;
   }
   /* the notes list is a full-screen overlay (covers the editor); it has
      its own close button and the swipe-left gesture still works. Instead
@@ -1698,6 +1764,21 @@ details[open] > summary.tree-dir .dir-chev {
   }
   .brand .muted {
     display: none; /* имя устройства */
+  }
+}
+
+/* touch devices wider than the phone breakpoint (tablets, touch laptops):
+   the desktop layout stays, but tappable controls still meet the 44px floor */
+@media (pointer: coarse) {
+  button {
+    min-height: 44px;
+  }
+  .inp {
+    min-height: 44px;
+  }
+  .icon-btn {
+    min-width: 44px;
+    min-height: 44px;
   }
 }
 

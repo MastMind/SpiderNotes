@@ -18,6 +18,9 @@ axum = "0.8"
 tower-http = { version = "0.6", features = ["fs"] }
 tauri-plugin-dialog = "2"
 tauri-plugin-opener = "2"
+# Rust-side file access for the media "Download…" copy: Android's save
+# dialog yields a content:// URI that only ContentResolver can write.
+tauri-plugin-fs = "2"
 anyhow = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

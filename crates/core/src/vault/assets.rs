@@ -39,6 +39,14 @@ impl Vault {
         crate::assets::delete(&self.root, paths)
     }
 
+    /// Resolve a media reference from a note body to an existing file under
+    /// the vault root — the "Download…" item of the editor's media menu.
+    /// Guarded in `crate::assets::resolve_media` (must stay inside the vault;
+    /// a symlink escaping it is rejected).
+    pub fn resolve_media(&self, src: &str) -> anyhow::Result<std::path::PathBuf> {
+        crate::assets::resolve_media(&self.root, src)
+    }
+
     /// The media files a note body references that exist in this vault
     /// (path + hash) — what goes into the summary's `assets` list. Always
     /// empty for encrypted notes: the references are unknowable inside

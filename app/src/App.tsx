@@ -38,6 +38,12 @@ export default function App() {
   const [notes, setNotes] = useState<NoteSummary[]>([]);
   const [folders, setFolders] = useState<string[]>([]);
   const [selected, setSelected] = useState<string | null>(null);
+  // The note open at the last quit, snapshotted at mount: the persistence
+  // effect below syncs `selected` -> storage, and its mount run (selected is
+  // still null) would erase the stored uuid before the async vault-open
+  // effect gets to restore it. The snapshot is taken before any effect runs,
+  // so restoring always reads the pre-erasure value.
+  const [lastNoteAtLoad] = useState(() => localStorage.getItem("sn.lastNote"));
   const [doc, setDoc] = useState("");
   const [dirty, setDirty] = useState(false);
   const [query, setQuery] = useState("");
@@ -445,6 +451,10 @@ export default function App() {
         setMediaPort(res.media_port);
         // signal a mass file disappearance (no tombstones created)
         setMassDisappeared(res.mass_disappeared ?? 0);
+        // arm the restore of the last-open note (consumed by the [notes]
+        // effect once this vault's list has landed; restoreRef is declared
+        // further down, the closure runs after mount)
+        restoreRef.current = lastNoteAtLoad;
         // populate the sync footer (p2p settings + relay state)
         if (!cancelled) {
           void refresh();
@@ -463,6 +473,15 @@ export default function App() {
       cancelled = true;
     };
   }, []);
+
+  // Persist the open note across launches: the next vault-open re-selects it.
+  // Deselecting (closing the note) clears the key — a user who closed the note
+  // before quitting gets an empty editor, as asked. The mount run erases the
+  // stored uuid, but restoration reads the `lastNoteAtLoad` snapshot instead.
+  useEffect(() => {
+    if (selected) localStorage.setItem("sn.lastNote", selected);
+    else localStorage.removeItem("sn.lastNote");
+  }, [selected]);
 
   useEffect(() => {
     const un1 = listen<PeerInfo[]>("peers-updated", (e) => setPeers(e.payload));
@@ -653,6 +672,18 @@ export default function App() {
       window.removeEventListener("touchstart", onStart);
       window.removeEventListener("touchend", onEnd);
     };
+  }, []);
+
+  // Errors raised by the live preview's media widgets (the "Download…"
+  // menu reports copy failures through this event — the widget layer has
+  // no access to the error state).
+  useEffect(() => {
+    const onErr = (e: Event) => {
+      const d = (e as CustomEvent).detail;
+      setError(typeof d === "string" && d ? d : "something went wrong");
+    };
+    window.addEventListener("sn-error", onErr);
+    return () => window.removeEventListener("sn-error", onErr);
   }, []);
 
   // First launch: fill the vault path with a platform-appropriate default
@@ -935,6 +966,31 @@ export default function App() {
     ],
   );
 
+  // selectNote's identity churns with its deps (flushSave -> refreshAssetReport
+  // depend on `open`), so the restore effect below reaches it through a ref:
+  // the ref object is stable and the effect cannot re-fire on the churn.
+  const selectNoteRef = useRef(selectNote);
+  selectNoteRef.current = selectNote;
+
+  // Re-open the note that was open at the last quit (sn.lastNote). This has
+  // to wait for the notes list: selectNote looks the uuid up in `notesRef`,
+  // which is only filled by the render that `setNotes` schedules — calling it
+  // right after setNotes (as the vault-open paths would) always finds an
+  // empty list. The open paths ARM the restore (restoreRef) and the effect
+  // consumes it on the first list that follows, once per vault open — a later
+  // refresh re-delivering the list cannot re-trigger it (and a device rename,
+  // which swaps the `open` object, never arms anything). A uuid no longer in
+  // the list (deleted, or from a different vault) is skipped — the editor
+  // stays empty, which is also what the user gets after closing the note
+  // before quitting.
+  const restoreRef = useRef<string | null>(null);
+  useEffect(() => {
+    const last = restoreRef.current;
+    if (!last || !notes.length) return;
+    restoreRef.current = null;
+    if (notes.some((x) => x.uuid === last)) void selectNoteRef.current(last);
+  }, [notes]);
+
   // The unlock dialog submitted: verify the password, then do the pending
   // action (open the note, or finish the move/delete that triggered it).
   const confirmUnlock = useCallback(async () => {
@@ -1102,6 +1158,8 @@ export default function App() {
       setVaultRoot(res.path);
       setMediaPort(res.media_port);
       setMassDisappeared(res.mass_disappeared ?? 0);
+      // arm the restore of the last-open note (see the [notes] effect)
+      restoreRef.current = lastNoteAtLoad;
       // populate the sync footer (p2p settings + relay state)
       void refresh();
       void refreshAssetReport();
@@ -1113,7 +1171,7 @@ export default function App() {
     } finally {
       setBusy(false);
     }
-  }, [pathInput, addLog, refreshAssetReport]);
+  }, [pathInput, addLog, refreshAssetReport, lastNoteAtLoad]);
 
   // the user confirmed the mass file disappearance — tombstone the
   // missing notes (the deletion now propagates to the peers)

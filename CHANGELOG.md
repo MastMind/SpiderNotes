@@ -3,6 +3,46 @@
 All notable changes to SpiderNotes are documented here. The format is grouped
 by release; within a release, items are grouped by theme.
 
+## [0.7.0] — Bigger touch targets on phones, the app remembers where you left off, PDF cards that open, media you can save from a note
+
+### Added
+
+- **Any media in a note can be saved with one click.** Right-click (or
+  long-press on a phone) an image, video, audio or PDF in the note editor —
+  a small menu offers "Download…": the native save dialog picks the
+  destination and the file is copied as-is. On Android the copy is written
+  to the chosen `content://` location; on desktop to the chosen path. The
+  core resolves the reference inside the vault and rejects anything that
+  escapes it (traversal, absolute paths, symlink tricks), so a hand-written
+  reference can never smuggle a file out. Remote (http) references get no
+  menu — the native one stays. A cancelled dialog is silent; a failed copy
+  shows in the error strip. Browser-level check:
+  `app/scripts/check-download-menu.mjs`.
+
+### Changed
+
+- **The phone UI is sized for fingers.** Buttons, inputs, icon buttons and
+  the note/folder rows grow ~1.4–1.5x with a 44px minimum tap size (the
+  platform guideline floor), and the UI text steps up a notch. Tablets and
+  touch laptops get the same 44px floor for tappable controls. The desktop
+  layout is unchanged.
+- **The app remembers where you left off.** Collapsed folders stay
+  collapsed across restarts, and the note that was open at quit reopens
+  with the vault. Close the note before quitting and the editor stays
+  empty — only notes you left open come back.
+
+### Fixed
+
+- **The PDF card no longer dies on click.** On Windows and Android,
+  clicking a PDF card opens the document in the system browser, whose PDF
+  viewer renders it and offers save/share. The old click asked the OS to
+  open a local file — a permission the app does not hold — and the failure
+  was swallowed, so nothing happened. A PDF that lives outside the vault's
+  hidden `.assets` folder has no direct link; the card now says so visibly
+  instead of failing silently. On WebKit (macOS / Linux desktop) PDFs keep
+  rendering inline as before. Browser-level check:
+  `app/scripts/check-pdf-card.mjs`.
+
 ## [0.6.1] — Desktop relay sync fixed: the pin store creates its own directory
 
 ### Fixed

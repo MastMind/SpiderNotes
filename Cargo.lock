@@ -3988,7 +3988,7 @@ dependencies = [
 
 [[package]]
 name = "spidernotes-app"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -4003,6 +4003,7 @@ dependencies = [
  "tauri",
  "tauri-build",
  "tauri-plugin-dialog",
+ "tauri-plugin-fs",
  "tauri-plugin-opener",
  "tokio",
  "tower-http",
@@ -4014,7 +4015,7 @@ dependencies = [
 
 [[package]]
 name = "spidernotes-core"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -4036,14 +4037,14 @@ dependencies = [
 
 [[package]]
 name = "spidernotes-fgservice"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "tauri",
 ]
 
 [[package]]
 name = "spidernotes-p2p"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4067,7 +4068,7 @@ dependencies = [
 
 [[package]]
 name = "spidernotes-server"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "rand",

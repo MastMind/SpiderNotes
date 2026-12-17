@@ -11,7 +11,7 @@ import {
   EditorView,
   WidgetType,
 } from "@codemirror/view";
-import { convertFileSrc } from "@tauri-apps/api/core";
+import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 
 // The vault's absolute root: local image/media sources in the markdown are
 // resolved against it (set by App on vault open).
@@ -93,29 +93,172 @@ function mediaHttpUrl(raw: string): string | null {
   );
 }
 
+// mediaHttpUrl, but null unless the src lives under the vault's .assets dir —
+// the only place the media server serves from. The PDF card uses this: a URL
+// outside .assets would 404 in the browser, so the card shows its error
+// state instead (the app's own import flow always writes the .assets/ prefix).
+function assetsHttpUrl(raw: string): string | null {
+  const rel = raw.trim().replace(/^\.\/+/, "");
+  return rel.startsWith(".assets/") && rel.length > ".assets/".length
+    ? mediaHttpUrl(raw)
+    : null;
+}
+
 // WebKit (macOS / Linux desktop) renders PDFs natively inside <embed>;
 // Windows WebView2 and Android/iOS WebViews would show a blank page, so
-// there a card opens the file in the system viewer instead.
+// there a card opens the file's loopback media URL in the system browser —
+// its PDF viewer renders the document and offers save/share.
 function canInlinePdf(): boolean {
   const ua = navigator.userAgent;
   return /AppleWebKit|WebKit/i.test(ua) && !/(Android|iPhone|iPad|Windows)/i.test(ua);
 }
 
-// Open a LOCAL file in the system default app (opener plugin in the app,
-// a new tab in a browser).
-function openLocalFile(abs: string) {
+// The markdown src as the backend's `save_media_as` expects it — the
+// vault-relative reference, percent-decoded — or null when the core could
+// never resolve it, so no "Download…" menu is attached: empty,
+// fragment-only (`#`), protocol-relative (`//`), or containing a scheme /
+// colon / backslash / leading slash (http(s), data, blob, asset:, a
+// Windows drive `C:\`, an absolute path — the core rejects every one of
+// these). Mirrors the guards in `assets::resolve_media`.
+function localSrc(raw: string): string | null {
+  const s = raw.trim();
+  if (!s || s.startsWith("#") || s.startsWith("//")) return null;
+  if (/[:\\]/.test(s) || s.startsWith("/")) return null;
+  return s;
+}
+
+// --- the media context menu ("Download…") ---
+//
+// Right-click (desktop) or long-press (touch) on an image / video / audio /
+// PDF widget opens a small menu with one item: save a copy of the file via
+// the native save dialog. The copy runs in Rust (`save_media_as`): the core
+// resolves and guards the vault-relative src, and the chosen destination —
+// a plain path on desktop, a `content://` URI on Android — is written
+// through the fs plugin. Failures surface through the window-level
+// "sn-error" event (App shows them in its error strip); a cancelled dialog
+// is silent.
+
+const MENU_LONG_PRESS_MS = 450; // the tree's long-press delay
+const MENU_MOVE_SLOP_PX = 8; // finger movement that cancels the long-press
+// A long-press also raises a synthetic contextmenu on Android — within
+// this window of a show, the second one is ignored (one menu, not two).
+const MENU_DEDUP_MS = 700;
+
+let menuEl: HTMLElement | null = null;
+let menuShownAt = 0;
+
+function reportError(msg: string) {
+  window.dispatchEvent(new CustomEvent("sn-error", { detail: msg }));
+}
+
+function onMenuPointerDown(ev: Event) {
+  const t = ev.target as Element | null;
+  if (!menuEl || (t && t.closest(".ctx-menu"))) return;
+  closeMediaMenu();
+}
+
+function closeMediaMenu() {
+  if (!menuEl) return;
+  document.removeEventListener("pointerdown", onMenuPointerDown, true);
+  menuEl.remove();
+  menuEl = null;
+}
+
+async function downloadMedia(raw: string) {
   const w = window as any;
-  if (/^https?:/i.test(abs)) {
-    openExternal(abs);
+  if (!w.__TAURI_INTERNALS__) {
+    reportError("download is only available inside the app");
     return;
   }
-  if (w.__TAURI_INTERNALS__) {
-    w.__TAURI_INTERNALS__
-      .invoke("plugin:opener|open_path", { path: abs })
-      .catch(() => {});
-    return;
+  try {
+    await invoke("save_media_as", { src: raw });
+  } catch (e) {
+    reportError(`download failed: ${e}`);
   }
-  window.open(abs, "_blank");
+}
+
+function showMediaMenu(x: number, y: number, raw: string) {
+  if (menuEl && Date.now() - menuShownAt < MENU_DEDUP_MS) return;
+  closeMediaMenu();
+  const el = document.createElement("span");
+  el.className = "ctx-menu";
+  const title = document.createElement("span");
+  title.className = "ctx-title";
+  title.textContent = "Media";
+  const item = document.createElement("span");
+  item.className = "ctx-item";
+  item.textContent = "Download…";
+  item.addEventListener("click", () => {
+    closeMediaMenu();
+    void downloadMedia(raw);
+  });
+  el.appendChild(title);
+  el.appendChild(item);
+  // .ctx-menu is position:fixed; place it at the pointer, clamped into
+  // the viewport (a widget at the right/bottom edge would otherwise push
+  // the menu off-screen)
+  el.style.left = "0px";
+  el.style.top = "0px";
+  document.body.appendChild(el);
+  const r = el.getBoundingClientRect();
+  el.style.left = `${Math.max(8, Math.min(x, window.innerWidth - r.width - 8))}px`;
+  el.style.top = `${Math.max(8, Math.min(y, window.innerHeight - r.height - 8))}px`;
+  document.addEventListener("pointerdown", onMenuPointerDown, true);
+  menuEl = el;
+  menuShownAt = Date.now();
+}
+
+// Attach the menu to a widget's root: right-click anywhere on it, or a
+// still long-press. `raw` null (a remote/scheme src) or a plain browser
+// (no Tauri bridge — the native context menu stays) attach nothing.
+function attachMediaMenu(el: HTMLElement, raw: string | null) {
+  if (!raw) return;
+  if (!(window as any).__TAURI_INTERNALS__) return;
+  let timer = 0;
+  let sx = 0;
+  let sy = 0;
+  const clear = () => {
+    if (timer) {
+      window.clearTimeout(timer);
+      timer = 0;
+    }
+  };
+  el.addEventListener("contextmenu", (ev) => {
+    ev.preventDefault();
+    ev.stopPropagation();
+    showMediaMenu(ev.clientX, ev.clientY, raw);
+  });
+  el.addEventListener(
+    "touchstart",
+    (ev) => {
+      if (ev.touches.length !== 1) return;
+      const t = ev.touches[0];
+      sx = t.clientX;
+      sy = t.clientY;
+      clear();
+      timer = window.setTimeout(() => {
+        timer = 0;
+        showMediaMenu(sx, sy, raw);
+      }, MENU_LONG_PRESS_MS);
+    },
+    { passive: true },
+  );
+  el.addEventListener(
+    "touchmove",
+    (ev) => {
+      if (!timer || ev.touches.length !== 1) return;
+      const t = ev.touches[0];
+      if (
+        Math.abs(t.clientX - sx) > MENU_MOVE_SLOP_PX ||
+        Math.abs(t.clientY - sy) > MENU_MOVE_SLOP_PX
+      ) {
+        clear();
+      }
+    },
+    { passive: true },
+  );
+  el.addEventListener("touchend", clear, { passive: true });
+  el.addEventListener("touchcancel", clear, { passive: true });
 }
 
 // --- clickable widgets for the preview ---
@@ -154,16 +297,21 @@ class BoxWidget extends WidgetType {
 // An inline image: replaces the whole `![alt](src)`; a load failure swaps
 // the <img> for a dashed placeholder with the alt text.
 class ImgWidget extends WidgetType {
-  constructor(readonly src: string, readonly alt: string) {
+  constructor(
+    readonly src: string,
+    readonly alt: string,
+    readonly raw: string | null = null,
+  ) {
     super();
   }
   eq(o: ImgWidget) {
-    return o.src === this.src && o.alt === this.alt;
+    return o.src === this.src && o.alt === this.alt && o.raw === this.raw;
   }
   toDOM(): HTMLElement {
     const wrap = document.createElement("span");
     wrap.className = "md-img-wrap";
     wrap.contentEditable = "false";
+    wrap.setAttribute("data-raw", this.raw ?? "");
     const img = document.createElement("img");
     img.className = "md-img";
     img.alt = this.alt;
@@ -173,6 +321,7 @@ class ImgWidget extends WidgetType {
       wrap.classList.add("md-img-broken");
       wrap.textContent = this.alt || "image";
     });
+    attachMediaMenu(wrap, this.raw);
     wrap.appendChild(img);
     return wrap;
   }
@@ -240,11 +389,14 @@ class MediaWidget extends WidgetType {
     readonly kind: "video" | "audio",
     readonly src: string,
     readonly fallback: string | null = null,
+    readonly raw: string | null = null,
   ) {
     super();
   }
   eq(o: MediaWidget) {
-    return o.kind === this.kind && o.src === this.src;
+    return (
+      o.kind === this.kind && o.src === this.src && o.raw === this.raw
+    );
   }
   // The player controls are interactive: without this CodeMirror treats a
   // click/drag on the seek bar or volume button as editor input (stealing
@@ -277,6 +429,7 @@ class MediaWidget extends WidgetType {
     const wrap = document.createElement("span");
     wrap.className = "md-media-wrap";
     wrap.contentEditable = "false";
+    wrap.setAttribute("data-raw", this.raw ?? "");
     const el = document.createElement(this.kind);
     el.className = this.kind === "video" ? "md-video" : "md-audio";
     el.controls = true;
@@ -301,38 +454,82 @@ class MediaWidget extends WidgetType {
       );
     }
     wrap.appendChild(el);
+    attachMediaMenu(wrap, this.raw);
     return wrap;
   }
 }
 
 // A PDF referenced as `![doc](doc.pdf)`: on WebKit (macOS / Linux desktop)
 // the first page (and the whole document) renders inline via <embed>;
-// elsewhere a card opens the file in the system viewer on click.
+// elsewhere a card opens the loopback media URL in the system browser (its
+// PDF viewer renders the file and offers save/share/download). The old
+// open_path flow died silent: the desktop command is scope-denied
+// (opener:default has no allow-open-path) and the Android bridge only
+// speaks URLs — and an empty catch hid both failures.
 class PdfWidget extends WidgetType {
-  constructor(readonly src: string, readonly name: string, readonly abs: string) {
+  constructor(
+    readonly src: string,
+    readonly name: string,
+    readonly abs: string,
+    readonly httpUrl: string | null,
+    readonly raw: string | null = null,
+  ) {
     super();
   }
   eq(o: PdfWidget) {
-    return o.src === this.src;
+    return o.src === this.src && o.raw === this.raw;
   }
   toDOM(): HTMLElement {
     const wrap = document.createElement("span");
     wrap.className = "md-pdf-wrap";
     wrap.contentEditable = "false";
+    wrap.setAttribute("data-raw", this.raw ?? "");
+    attachMediaMenu(wrap, this.raw);
     if (canInlinePdf()) {
       const el = document.createElement("embed");
       el.className = "md-pdf";
       el.type = "application/pdf";
       el.src = this.src;
       wrap.appendChild(el);
-    } else {
-      const card = document.createElement("span");
-      card.className = "md-pdf-card";
-      card.title = this.abs;
-      card.textContent = "PDF · " + this.name;
-      card.addEventListener("click", () => openLocalFile(this.abs));
-      wrap.appendChild(card);
+      return wrap;
     }
+    const card = document.createElement("span");
+    card.className = "md-pdf-card";
+    card.title = this.abs;
+    const ico = document.createElement("span");
+    ico.className = "md-pdf-ico";
+    ico.innerHTML =
+      '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>';
+    const txt = document.createElement("span");
+    txt.className = "md-pdf-name";
+    txt.textContent = this.name;
+    card.appendChild(ico);
+    card.appendChild(txt);
+    // a failed open must be VISIBLE (the old card swallowed every error)
+    const fail = (msg: string) => {
+      card.classList.add("md-pdf-card-err");
+      txt.textContent = msg;
+      window.setTimeout(() => {
+        card.classList.remove("md-pdf-card-err");
+        txt.textContent = this.name;
+      }, 2500);
+    };
+    card.addEventListener("click", () => {
+      const url = this.httpUrl;
+      const w = window as any;
+      if (!url) {
+        fail("outside .assets — no direct link");
+        return;
+      }
+      if (w.__TAURI_INTERNALS__) {
+        w.__TAURI_INTERNALS__
+          .invoke("plugin:opener|open_url", { url })
+          .catch(() => fail("cannot open the PDF"));
+      } else {
+        window.open(url, "_blank", "noopener");
+      }
+    });
+    wrap.appendChild(card);
     return wrap;
   }
 }
@@ -671,13 +868,15 @@ export function computePreviewDecos(doc: Text): DecorationSet {
       for (const [s, e, cls] of collectInline(text, from)) {
         if (cls.startsWith(P_IMG)) {
           const [src, alt] = cls.slice(P_IMG.length).split("|");
+          const raw = decodeURIComponent(src);
           items.push({
             from: s,
             to: e,
             deco: Decoration.replace({
               widget: new ImgWidget(
-                resolveSrc(decodeURIComponent(src)),
+                resolveSrc(raw),
                 decodeURIComponent(alt),
+                localSrc(raw),
               ),
             }),
             side: 1,
@@ -699,11 +898,18 @@ export function computePreviewDecos(doc: Text): DecorationSet {
             deco: Decoration.replace({
               widget:
                 kind === "pdf"
-                  ? new PdfWidget(assetSrc, name, absPath(raw))
+                  ? new PdfWidget(
+                      assetSrc,
+                      name,
+                      absPath(raw),
+                      assetsHttpUrl(raw),
+                      localSrc(raw),
+                    )
                   : new MediaWidget(
                       kind === "video" ? "video" : "audio",
                       httpSrc ?? assetSrc,
                       httpSrc ? assetSrc : null,
+                      localSrc(raw),
                     ),
             }),
             side: 1,

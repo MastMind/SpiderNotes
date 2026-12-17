@@ -8,11 +8,14 @@ use spidernotes_p2p::agent::{
 use spidernotes_p2p::discovery::{Discovery, PeerEvent, PeerInfo};
 use spidernotes_p2p::relay::check_secret_strength;
 use spidernotes_p2p::transport::SyncListener;
+use std::io::{BufReader, BufWriter};
 use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager};
+use tauri_plugin_dialog::DialogExt;
+use tauri_plugin_fs::{FilePath, FsExt, OpenOptions};
 use tokio::net::TcpStream;
 use uuid::Uuid;
 
@@ -1120,6 +1123,59 @@ pub async fn delete_assets(app: AppHandle, paths: Vec<String>) -> Result<u64, St
     let _gate = st.sync_gate.lock().await;
     let v = vault_or_err(&st)?;
     v.delete_assets(&paths).map_err(|e| e.to_string())
+}
+
+/// Save a copy of a media file referenced in a note — the "Download…" item
+/// in the editor's media context menu (right-click / long-press). `src` is
+/// the vault-relative markdown reference (decoded by the frontend); the core
+/// resolves and guards it (a file INSIDE the vault; symlink escapes and
+/// traversal rejected). The destination comes from the native save dialog:
+/// a plain path on desktop, a `content://` URI on Android
+/// (ACTION_CREATE_DOCUMENT) — both are written through the fs plugin's
+/// `Fs`, which resolves content URIs with ContentResolver. Returns the
+/// chosen destination, or `None` when the user cancelled.
+#[tauri::command]
+pub async fn save_media_as(app: AppHandle, src: String) -> Result<Option<String>, String> {
+    let st = (*app.state::<AppState>()).clone();
+    let v = vault_or_err(&st)?;
+    let from = v.resolve_media(&src).map_err(|e| e.to_string())?;
+    let name = from
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "media".to_string());
+    // The dialog runs OUTSIDE the sync gate: it can sit open for minutes
+    // while the user browses, and the gate would stall every save and
+    // delete behind it.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.dialog()
+        .file()
+        .set_file_name(&name)
+        .save_file(move |p| {
+            let _ = tx.send(p);
+        });
+    let dest = rx
+        .await
+        .map_err(|_| "the save dialog closed unexpectedly".to_string())?;
+    let Some(dest) = dest else {
+        return Ok(None); // cancelled
+    };
+    let shown = match &dest {
+        FilePath::Path(p) => p.to_string_lossy().into_owned(),
+        FilePath::Url(u) => u.to_string(),
+    };
+    // Gate around the copy only: a peer sync may be writing the same asset.
+    let _gate = st.sync_gate.lock().await;
+    let mut opts = OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    let mut out = app
+        .fs()
+        .open(dest, opts)
+        .map_err(|e| format!("cannot open the destination: {e}"))?;
+    let mut src_file =
+        std::fs::File::open(&from).map_err(|e| format!("cannot read {name}: {e}"))?;
+    std::io::copy(&mut BufReader::new(&mut src_file), &mut BufWriter::new(&mut out))
+        .map_err(|e| format!("copy failed: {e}"))?;
+    Ok(Some(shown))
 }
 
 /// A dropped file's name reduced to a safe single path component

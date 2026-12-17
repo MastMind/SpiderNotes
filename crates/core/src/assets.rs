@@ -7,7 +7,7 @@
 
 use anyhow::{bail, Context, Result};
 use serde::Serialize;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::note::{AssetRef, sha256_hex};
 
@@ -334,6 +334,52 @@ pub fn delete(root: &Path, paths: &[String]) -> Result<u64> {
     Ok(freed)
 }
 
+/// Resolve a media reference from a note body to an existing file under the
+/// vault root — the "Download…" item of the editor's media context menu.
+/// The src is the markdown reference as the frontend decoded it: it may name
+/// ANY file in the vault (imported media lives under `.assets/`, a
+/// hand-written reference may point anywhere). Guarded like `write`/`delete`
+/// — no backslashes, colons, absolute paths, `.`/`..`/empty components or
+/// components ending in `.`/a space — and the result must canonicalize
+/// under the vault root, so a symlink inside the vault cannot smuggle a
+/// file from outside. Returns the canonical path of the file.
+pub fn resolve_media(root: &Path, src: &str) -> Result<PathBuf> {
+    let r = src.trim();
+    if r.is_empty() || !is_local_src(r) {
+        bail!("not a local media reference: {src}");
+    }
+    if r.starts_with('/') || r.contains('\\') || r.contains(':') {
+        bail!("not a vault-relative media path: {src}");
+    }
+    let mut s = r.to_string();
+    while let Some(rest) = s.strip_prefix("./") {
+        s = rest.to_string();
+    }
+    let mut clean = String::new();
+    for part in s.split('/') {
+        if part.is_empty() || part == "." || part == ".." {
+            bail!("not a vault-relative media path: {src}");
+        }
+        if matches!(part.chars().last(), Some('.' | ' ')) {
+            bail!("not a vault-relative media path: {src}");
+        }
+        clean.push_str(part);
+        clean.push('/');
+    }
+    clean.pop(); // the trailing separator
+    let joined = root.join(&clean);
+    let meta = std::fs::metadata(&joined).with_context(|| format!("media not found: {src}"))?;
+    if !meta.is_file() {
+        bail!("not a file: {src}");
+    }
+    let root_c = root.canonicalize().context("vault root unavailable")?;
+    let abs = joined.canonicalize().with_context(|| format!("media path unusable: {src}"))?;
+    if !abs.starts_with(&root_c) {
+        bail!("media escapes the vault: {src}");
+    }
+    Ok(abs)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -564,5 +610,84 @@ mod tests {
         // a missing file is skipped, not an error
         assert_eq!(delete(&d, &[".assets/gone.png".to_string()]).unwrap(), 0);
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    // --- 0.7.0: resolve_media — the "Download…" menu item ---
+
+    #[test]
+    fn resolve_media_finds_files_anywhere_in_the_vault() {
+        let d = tempdir("rm-ok");
+        std::fs::create_dir_all(d.join(".assets")).unwrap();
+        std::fs::write(d.join(".assets/scan.pdf"), b"%PDF-1.4").unwrap();
+        std::fs::create_dir_all(d.join("sub dir")).unwrap();
+        std::fs::write(d.join("sub dir/a b.png"), b"89504e47").unwrap();
+        std::fs::write(d.join("pic.png"), b"x").unwrap();
+        let rc = d.canonicalize().unwrap();
+        assert_eq!(resolve_media(&d, "pic.png").unwrap(), rc.join("pic.png"));
+        // a leading ./ is the markdown form the editor writes
+        assert_eq!(resolve_media(&d, "./pic.png").unwrap(), rc.join("pic.png"));
+        assert_eq!(
+            resolve_media(&d, ".assets/scan.pdf").unwrap(),
+            rc.join(".assets/scan.pdf")
+        );
+        // spaces survive (the frontend percent-decodes before sending)
+        assert_eq!(
+            resolve_media(&d, "sub dir/a b.png").unwrap(),
+            rc.join("sub dir/a b.png")
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn resolve_media_rejects_hostile_forms() {
+        let d = tempdir("rm-bad");
+        std::fs::write(d.join("pic.png"), b"x").unwrap();
+        std::fs::create_dir_all(d.join("adir")).unwrap();
+        for bad in [
+            "",
+            "   ",
+            "../secret.png",
+            "sub/../../secret.png",
+            ".assets/../../pic.png",
+            "/etc/passwd",
+            "a\\b.png",
+            "C:\\pics\\a.png",
+            "http://x/y.png",
+            "data:image/png;base64,AA",
+            "#anchor",
+            "//host/pic.png",
+            "pic.png.",
+            "pic .png",
+            "a/./b",
+            "a//b",
+            "a/",
+            "nope.png",
+            "adir",
+        ] {
+            assert!(resolve_media(&d, bad).is_err(), "must reject: {bad:?}");
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_media_rejects_a_symlink_out_of_the_vault() {
+        let d = tempdir("rm-sym");
+        let outside = tempdir("rm-outside");
+        let secret = outside.join("secret.png");
+        std::fs::write(&secret, b"x").unwrap();
+        // std has no stable symlink-creation API; `ln -s` is enough for a test
+        let link = d.join("link.png");
+        let ok = std::process::Command::new("ln")
+            .args(["-s", &secret.to_string_lossy(), &link.to_string_lossy()])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        assert!(ok, "could not create the test symlink");
+        // the link itself resolves to an existing file, but NOT under the
+        // vault: the canonical-path check is what stops it
+        assert!(resolve_media(&d, "link.png").is_err());
+        let _ = std::fs::remove_dir_all(&d);
+        let _ = std::fs::remove_dir_all(&outside);
     }
 }

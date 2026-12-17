@@ -115,6 +115,11 @@ pub fn run() {
         })
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
+        // Rust-side only in this app (the media "Download…" copy goes
+        // through `app.fs()` for Android content:// destinations); the
+        // frontend gets no fs permissions, so the plugin's IPC commands
+        // stay unreachable.
+        .plugin(tauri_plugin_fs::init())
         .plugin(spidernotes_fgservice::init())
         .invoke_handler(tauri::generate_handler![
             commands::open_vault,
@@ -130,6 +135,7 @@ pub fn run() {
             commands::delete_note,
             commands::rename_note,
             commands::import_media_file,
+            commands::save_media_as,
             commands::asset_report,
             commands::delete_assets,
             commands::create_encrypted_note,
