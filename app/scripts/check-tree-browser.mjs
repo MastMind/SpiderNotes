@@ -761,6 +761,14 @@ check(
   JSON.stringify({ reopen, reopenLs }),
 );
 
+// ---- 9. the rail glyph (0.7.3): the bidirectional arrow "move panel
+// there-and-back" — the single chevron read as a bare direction, not a toggle.
+const railD = await evalJs(`(() => {
+  const p = document.querySelector(".side-rail svg path");
+  return p ? p.getAttribute("d") : null;
+})()`);
+check("the notes-list rail shows the ⇄ (move-horizontal) glyph", !!railD && String(railD).includes("M2 12h20"), String(railD));
+
 console.log("\n=== EXCEPTIONS ===");
 if (exceptions.length) {
   fail++;

@@ -3,6 +3,38 @@
 All notable changes to SpiderNotes are documented here. The format is grouped
 by release; within a release, items are grouped by theme.
 
+## [0.7.3] — Autosave that never drops an edit, no phantom save conflicts, a clearer panel rail
+
+### Fixed
+
+- **Switching notes no longer loses unsaved text** (external audit, P1).
+  Moving on — a tree click, a wikilink jump, closing the note — now flushes
+  the pending autosave edit first and switches only once the save landed. A
+  save conflict or an error keeps you on the note: the buffer stays for a
+  retry (the dialog / error strip is on screen). The encrypted-note flow is
+  covered too: the note you leave is saved before the password dialog
+  appears, and the dialog is modal, so nothing can dirty the buffer while
+  it is up. Browser-level check: `app/scripts/check-autosave.mjs`.
+- **The phantom "Save conflict — pick a version" dialog while typing is
+  gone** (the "device vs disk" conflict on a single-device vault). When
+  keystrokes landed while an autosave was in flight, the merge base was
+  re-based on the NEWER buffer instead of what the disk actually held — the
+  next save compared a base ahead of the disk, reported a conflict, and the
+  mid-flight keystrokes were silently dropped. Saves now snapshot the exact
+  bytes they send and re-base on that snapshot; keystrokes that land
+  mid-flight stay dirty and the next autosave saves them.
+- **Closing an encrypted note no longer fails with "note is locked".** The
+  save is now awaited before the held key is dropped: locking is a sync
+  command and used to win the race, failing the in-flight save and losing
+  the edit.
+
+### Changed
+
+- **The full-height rail that toggles the notes list (desktop) shows a
+  bidirectional arrow (⇄)** instead of a single chevron — it reads as "move
+  the panel there and back" rather than a bare direction. Asserted in
+  `app/scripts/check-tree-browser.mjs`.
+
 ## [0.7.2] — The notes tree remembers which folders you folded
 
 ### Fixed

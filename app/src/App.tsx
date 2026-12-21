@@ -10,11 +10,10 @@ import { NotesTree, formatWhen } from "./NotesTree";
 import { PeersPanel } from "./PeersPanel";
 import { THEMES } from "./themes";
 import {
-  ChevronLeftIcon,
-  ChevronRightIcon,
   CloseIcon,
   GearIcon,
   GlobeIcon,
+  MoveHorizontalIcon,
   NoteIcon,
   PlusIcon,
   SearchIcon,
@@ -893,27 +892,64 @@ export default function App() {
   }, [delConfirm]);
 
   // Immediate (non-debounced) save of the open document. Runs from the
-  // autosave timer, from the hide/exit hooks and from closing the open note,
-  // so pending keystrokes are never lost.
-  const flushSave = useCallback(async () => {
+  // autosave timer, from the hide/exit hooks, from closing the open note and
+  // from every note switch, so pending keystrokes are never lost. Returns
+  // what happened — the switch paths gate on it (0.7.3 audit): "saved"/
+  // "merged"/"clean" allow moving on; "pending" (edits landed while the
+  // flush was in flight), "conflict" and "error" keep the user (and the
+  // buffer) on the note.
+  const flushSave = useCallback(
+    async (): Promise<"clean" | "saved" | "merged" | "pending" | "conflict" | "error"> => {
     if (saveTimer.current) {
       window.clearTimeout(saveTimer.current);
       saveTimer.current = null;
     }
     const uuid = selectedRef.current;
-    if (!uuid) return;
-    if (!dirtyRef.current) return;
+    if (!uuid) return "clean";
+    if (!dirtyRef.current) return "clean";
     const n = notesRef.current.find((x) => x.uuid === uuid);
-    if (!n) return;
+    if (!n) return "clean";
+    // Snapshot the exact bytes being sent. The result must be applied to
+    // THESE — never to whatever the editor holds when the save resolves:
+    // keystrokes landing mid-flight used to re-base the merge base on the
+    // NEWER buffer, so the next save sent a base that was ahead of the disk
+    // and conflicted with it for no reason (the phantom "this device vs
+    // disk" dialog on a single-device vault), while the mid-flight keystrokes
+    // were silently dropped by the unconditional setDirty(false) below.
+    const doc = docRef.current;
+    const base = baseRef.current;
     try {
-      const res = await api.saveNote(n.path, docRef.current, baseRef.current);
+      const res = await api.saveNote(n.path, doc, base);
       if (res.t === "conflict") {
         // The note changed on disk (a peer sync, an external editor) and the
         // changes overlap: nothing was written — ask the user which version
-        // to keep instead of letting the stale buffer clobber it.
+        // to keep instead of letting the stale buffer clobber it. `mine` is
+        // the LIVE buffer: edits may have landed while this save was flying.
         setSaveConflict({ path: n.path, disk: res.disk, mine: docRef.current });
         addLog(`save conflict on ${n.path}: choose which version to keep`);
-        return;
+        return "conflict";
+      }
+      if (selectedRef.current !== uuid) {
+        // The editor moved to another note while this save was in flight:
+        // the disk holds this snapshot; the newer buffer belongs to the
+        // other note's own flush. Nothing to adopt here.
+        return res.t === "merged" ? "merged" : "saved";
+      }
+      if (docRef.current !== doc) {
+        // The user typed while the save was in flight. The disk now holds
+        // `doc` (or its merge): re-base on the SNAPSHOT — not on the newer
+        // buffer, that is the phantom-conflict fix — and keep the newer text
+        // dirty; those keystrokes already re-armed the autosave timer, so
+        // the next flush saves them against what the disk actually holds.
+        // "pending" tells the switch paths to stay put until then.
+        baseRef.current = doc;
+        addLog(
+          res.t === "merged"
+            ? `saved (merged with the newer version): ${n.path}`
+            : `saved: ${n.path}`,
+        );
+        void refresh();
+        return "pending";
       }
       if (res.t === "merged") {
         // A sync brought newer lines in while the user was typing: the save
@@ -923,25 +959,40 @@ export default function App() {
         baseRef.current = res.content;
         addLog(`saved (merged with the newer version): ${n.path}`);
       } else {
-        baseRef.current = docRef.current;
+        baseRef.current = doc;
         addLog(`saved: ${n.path}`);
       }
       setDirty(false);
       void refresh();
       // a saved note may have gained/lost asset references — rescan
       void refreshAssetReport();
+      return res.t === "merged" ? "merged" : "saved";
     } catch (e) {
       setError(String(e));
       addLog(`save failed: ${n.path}`);
+      return "error";
     }
-  }, [addLog, refresh, refreshAssetReport]);
+    },
+    [addLog, refresh, refreshAssetReport],
+  );
 
   const selectNote = useCallback(
     async (uuid: string) => {
+      // Moving on — switch, wikilink jump, close — must never drop the open
+      // note's pending edits (0.7.3 audit): flush FIRST and only move on once
+      // the save landed. "pending" means edits landed while the flush was in
+      // flight — the re-armed autosave saves them shortly; repeat the click
+      // once the status bar settles. A conflict or a save error keeps the
+      // user on the note: the dialog / error strip is on screen and the
+      // buffer stays for a retry.
+      const st = await flushSave();
+      if (st === "pending" || st === "conflict" || st === "error") return;
       if (uuid === selectedRef.current) {
         // tapping the open note again closes it (deselect). The notes list
         // stays open — the user is mid-browse and may open another note.
-        void flushSave();
+        // The held key is dropped AFTER the save: an encrypted note's save
+        // needs the key until its bytes are on disk, and lock_note is a sync
+        // command that would otherwise win the race and fail the save.
         lockSelectedIfEncrypted();
         setSelected(null);
         setDoc("");
@@ -951,7 +1002,10 @@ export default function App() {
       const n = notesRef.current.find((x) => x.uuid === uuid);
       if (!n) return;
       if (n.encrypted && !unlockedRef.current.has(uuid)) {
-        // ask for the password first, then open (confirmUnlock continues)
+        // ask for the password first, then open (confirmUnlock continues) —
+        // the flush above already saved the note we leave. The dialog is
+        // modal and focuses its own input, so the buffer cannot gain edits
+        // while it is up.
         setUnlockPass("");
         setUnlockState({ uuid, action: "open" });
         return;
@@ -1703,7 +1757,7 @@ export default function App() {
             }
             onClick={() => setShowSidebar((v) => !v)}
           >
-            {showSidebar ? <ChevronLeftIcon /> : <ChevronRightIcon />}
+            <MoveHorizontalIcon />
           </button>
           <div className="main-content">
             {webviewBanner && (

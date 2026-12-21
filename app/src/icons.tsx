@@ -60,6 +60,16 @@ export function ChevronRightIcon({ size = 15, className }: IconProps) {
   );
 }
 
+// The notes-list rail (0.7.3): one arrow, heads both ways — "move the panel
+// there-and-back". A single chevron read as a bare direction, not a toggle.
+export function MoveHorizontalIcon({ size = 15, className }: IconProps) {
+  return (
+    <svg {...svgProps(size)} className={className}>
+      <path d="m18 8 4 4-4 4M6 8l-4 4 4 4M2 12h20" />
+    </svg>
+  );
+}
+
 export function CheckIcon({ size = 13, className }: IconProps) {
   return (
     <svg {...svgProps(size)} className={className}>
