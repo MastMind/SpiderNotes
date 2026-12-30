@@ -3,6 +3,26 @@
 All notable changes to SpiderNotes are documented here. The format is grouped
 by release; within a release, items are grouped by theme.
 
+## [0.7.4] — Ctrl+A that works in any layout, and a drag that can no longer duplicate your note
+
+### Fixed
+
+- **Ctrl+A selects all in the editor regardless of keyboard layout.** The
+  select-all shortcut is matched against the key's label, so with a Cyrillic
+  (or other non-Latin) layout active Ctrl+A arrived as "Ctrl-ф" and the
+  binding never fired — in the desktop app there is no native select-all to
+  fall back on, so the shortcut looked dead. Select-all is now also caught by
+  the physical key, so it works in every layout; dialog fields keep their
+  native Ctrl+A. Browser-level check: `app/scripts/check-editor-input.mjs`.
+- **Dragging text inside the editor can no longer duplicate your note.** A
+  dragged selection used to be re-inserted at the drop point while the
+  original stayed in place, splicing the note and leaving a copy behind — the
+  "note started over from the fragment" corruption. The editor now blocks
+  in-editor text drags outright (the drag never starts, and any stray text
+  drop is ignored before the built-in handler can touch the document), so the
+  note can't be corrupted this way. Dragging files and URLs in from outside is
+  unaffected. Browser-level check: `app/scripts/check-editor-input.mjs`.
+
 ## [0.7.3] — Autosave that never drops an edit, no phantom save conflicts, a clearer panel rail
 
 ### Fixed

@@ -296,8 +296,18 @@ export function Editor({
         // .assets/ dir and a ![name](rel) is inserted at the drop point. These
         // handlers run BEFORE CM's built-in drop handler (which would read
         // the file as text and paste its bytes), so a file drop must
-        // return true.
+        // return true. Text drag&drop inside the editor is disabled entirely
+        // (0.7.x corruption): a dragged fragment used to be re-inserted
+        // without the original removed — "the note started over from the
+        // fragment". dragstart is cancelled (an internal drag never starts,
+        // so no engine-native text move can run either) and a text drop that
+        // arrives anyway is swallowed before CM's built-in dropText touches
+        // the doc. External drops (files, URLs) start outside the editor and
+        // never pass through its dragstart.
         EditorView.domEventHandlers({
+          dragstart() {
+            return true; // preventDefault -> no drag operation starts inside the editor
+          },
           dragover(event) {
             const dt = (event as DragEvent).dataTransfer;
             if (dt?.types.includes("Files")) {
@@ -322,7 +332,8 @@ export function Editor({
               return true;
             }
             // a URL dragged from a browser becomes a link card, not raw
-            // text; any other text drop keeps CM's default handling
+            // text; any other text drop is swallowed (text drag&drop must
+            // never touch the doc)
             const txt = (
               (dt?.getData("text/uri-list") || dt?.getData("text/plain") || "")
                 .split("\n")[0] ?? ""
@@ -336,7 +347,7 @@ export function Editor({
               insertUrl(view, txt, pos);
               return true;
             }
-            return false;
+            return true; // preventDefault + skip CM's built-in dropText
           },
           paste(event, view) {
             const text =
@@ -436,6 +447,33 @@ export function Editor({
       ),
     });
   }, [readOnly]);
+
+  // Ctrl+A safety net: CM's Mod-a binding matches on event.key, which is
+  // layout-dependent (a Cyrillic Ctrl+A arrives as "Ctrl-ф" and never
+  // matches), and a keydown that misses the editor (focus elsewhere) never
+  // reaches the keymap at all. Catch it at the window level by the physical
+  // key (e.code) and select the whole doc. CM's keymap having handled the
+  // event already shows up as defaultPrevented.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return;
+      if (!(e.ctrlKey || e.metaKey) || e.shiftKey || e.altKey) return;
+      if (e.code !== "KeyA") return;
+      const t = e.target;
+      // dialog fields keep their native Ctrl+A
+      if (t instanceof HTMLElement && t.closest("input, textarea, select")) return;
+      const v = viewRef.current;
+      if (!v) return;
+      e.preventDefault();
+      v.focus();
+      v.dispatch({
+        selection: { anchor: 0, head: v.state.doc.length },
+        userEvent: "select",
+      });
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
 
   return (
     <div className={`editor-wrap${readOnly ? " editor-locked" : ""}`}>
